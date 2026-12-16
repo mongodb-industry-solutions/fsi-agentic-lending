@@ -35,6 +35,7 @@ BIAN_ENV = \
 	COLL_PIPELINE_LOCKS=lendingPipelineLocks \
 	COLL_OFFICERS=lendingOfficers \
 	COLL_RENEWALS=lendingRenewals \
+	COLL_FLOOD_EVENTS=lendingFloodEvents \
 	DOCUMENTS_VECTOR_INDEX=lendingDocumentsVectorIdx \
 	POLICIES_VECTOR_INDEX=lendingPoliciesVectorIdx
 
