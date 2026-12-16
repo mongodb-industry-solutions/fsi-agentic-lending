@@ -94,6 +94,8 @@ sidecarContainers:
         value: 'lendingPipelineLocks'
       - name: COLL_RENEWALS
         value: 'lendingRenewals'
+      - name: COLL_FLOOD_EVENTS
+        value: 'lendingFloodEvents'
       # Atlas Vector Search index names as created on leafy_bank_bian. The code
       # defaults (documents_vector_idx / policies_vector_idx) do not exist there,
       # so vector search would silently return nothing.

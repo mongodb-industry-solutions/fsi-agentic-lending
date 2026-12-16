@@ -42,6 +42,7 @@ _DEFAULTS = {
     "officers": "officers",
     "pipeline_locks": "pipeline_locks",
     "customers": "customers",
+    "flood_events": "flood_events",
 }
 
 # `borrowers` is retired by the BIAN migration (folded into `customers`) and
