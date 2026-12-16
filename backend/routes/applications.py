@@ -7,6 +7,7 @@ import re
 import time
 from fastapi import APIRouter, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 from models.schemas import ApplicationCreateRequest
 from services import application_service
 from db.mdb import get_db
@@ -29,11 +30,42 @@ def _read_app(stored):
     """None-safe read_loan, for the snapshot-then-stream paths."""
     return read_loan(stored) if stored else None
 
+
+def _queue_change_message(change: dict) -> dict | None:
+    """Translate a Mongo change event, including deletes, for the queue WS."""
+    operation = change.get("operationType", "unknown")
+    if operation == "delete":
+        object_id = (change.get("documentKey") or {}).get("_id")
+        if object_id is None:
+            return None
+        return {
+            "type": "change",
+            "operation": "delete",
+            "application": {"_id": str(object_id)},
+        }
+
+    doc = _read_app(change.get("fullDocument"))
+    if not doc or doc.get("seed_complete"):
+        return None
+    return {
+        "type": "change",
+        "operation": operation,
+        "application": application_service.serialize_doc(doc),
+    }
+
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["applications"])
 
 APP_ID_PATTERN = re.compile(r'^APP-[A-Z0-9-]{4,20}$')
+DEMO_SESSION_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+
+
+class DemoResetRequest(BaseModel):
+    demo_session_id: str = Field(
+        ..., min_length=1, max_length=128, pattern=DEMO_SESSION_ID_PATTERN
+    )
 
 
 def _validate_app_id(app_id: str):
@@ -122,23 +154,27 @@ async def create_application(req: ApplicationCreateRequest):
 
 
 @router.post("/demo/reset")
-async def reset_demo(x_demo_reset: str = Header(default=None)):
-    """Wipe all demo-created applications and related data. Preserves seeded data.
+async def reset_demo(
+    req: DemoResetRequest,
+    x_demo_reset: str = Header(default=None),
+):
+    """Delete only the requesting session's non-seed applications and related data.
 
-    Requires header X-Demo-Reset: confirm to prevent accidental invocation.
+    Requires both a validated session id and X-Demo-Reset: confirm. There is
+    deliberately no session-less/global reset path.
     """
     if x_demo_reset != "confirm":
         raise HTTPException(status_code=400, detail="Missing required header: X-Demo-Reset: confirm")
-    result = application_service.reset_all_demo_data()
+    result = application_service.reset_all_demo_data(req.demo_session_id)
     return result
 
 
 @router.get("/applications")
 async def list_applications(skip: int = 0, limit: int = 50):
-    """List all applications."""
-    limit = min(max(limit, 1), 200)
+    """List applications; limit=0 requests an uncapped queue-reconciliation snapshot."""
+    limit = min(max(limit, 0), 200)
     skip = max(skip, 0)
-    return application_service.list_applications(skip=skip, limit=limit)
+    return application_service.list_applications(skip=skip, limit=limit or None)
 
 
 @router.get("/portfolio/stats")
@@ -404,17 +440,18 @@ async def stream_status(app_id: str):
     - No `{type: 'error'}` on transient failure — EventSource retries on its own.
     """
     _validate_app_id(app_id)
+    initial_app = _read_app(await asyncio.to_thread(
+        coll("applications").find_one, {_k("application_id"): app_id}
+    ))
+    if not initial_app:
+        raise HTTPException(status_code=404, detail=f"Application {app_id} not found")
 
     async def event_generator():
-        db = get_db()
-
-        # Snapshot-on-connect: send current status first
-        app = await asyncio.to_thread(
-            coll("applications").find_one, {_k("application_id"): app_id}
-        )
-        app = _read_app(app)
-        if app:
-            yield f"data: {json.dumps({'type': 'status', 'status': app.get('status', 'unknown'), 'status_detail': app.get('status_detail', '')})}\n\n"
+        # Snapshot-on-connect: send current status first. The parent lookup is
+        # done before StreamingResponse is returned so a missing app is a real
+        # HTTP 404 rather than an empty, endlessly open SSE connection.
+        app = initial_app
+        yield f"data: {json.dumps({'type': 'status', 'status': app.get('status', 'unknown'), 'status_detail': app.get('status_detail', '')})}\n\n"
 
         pipeline = [
             {
@@ -446,19 +483,21 @@ async def stream_status(app_id: str):
                     current = _read_app(await asyncio.to_thread(
                         coll("applications").find_one, {_k("application_id"): app_id}
                     ))
-                    if current:
-                        cur_status = current.get("status")
-                        cur_updated = current.get("updated_at")
-                        if cur_status != last_status or cur_updated != last_updated_at:
-                            last_status = cur_status
-                            last_updated_at = cur_updated
-                            event = {
-                                "type": "status",
-                                "status": cur_status or "",
-                                "status_detail": current.get("status_detail", ""),
-                                "updated_at": cur_updated.isoformat() if hasattr(cur_updated, "isoformat") else "",
-                            }
-                            yield f"data: {json.dumps(event)}\n\n"
+                    if not current:
+                        logger.info("Status stream for %s closed: application no longer exists", app_id)
+                        return
+                    cur_status = current.get("status")
+                    cur_updated = current.get("updated_at")
+                    if cur_status != last_status or cur_updated != last_updated_at:
+                        last_status = cur_status
+                        last_updated_at = cur_updated
+                        event = {
+                            "type": "status",
+                            "status": cur_status or "",
+                            "status_detail": current.get("status_detail", ""),
+                            "updated_at": cur_updated.isoformat() if hasattr(cur_updated, "isoformat") else "",
+                        }
+                        yield f"data: {json.dumps(event)}\n\n"
                     await asyncio.sleep(1.0)
                     heartbeat_counter += 1
                     # Emit heartbeat every 2s to defeat Envoy/Istio buffering
@@ -521,7 +560,10 @@ async def stream_status(app_id: str):
                     # "in review"), and `status_detail` / `updated_at` are
                     # stored as `assessment.statusDetail` / `updatedAt` and so
                     # always read empty.
-                    doc = _read_app(change.get("fullDocument")) or {}
+                    doc = _read_app(change.get("fullDocument"))
+                    if not doc:
+                        logger.info("Status stream for %s closed: application no longer exists", app_id)
+                        return
                     updated_at = doc.get("updated_at", "")
                     event = {
                         "type": "status",
@@ -537,6 +579,21 @@ async def stream_status(app_id: str):
                 else:
                     await asyncio.sleep(0.5)
                     heartbeat_counter += 1
+                    # Deletes do not match this update/replace-only pipeline.
+                    # Check the parent alongside each heartbeat so a demo reset
+                    # closes an established stream instead of leaking it forever.
+                    if heartbeat_counter % 2 == 0:
+                        exists = await asyncio.to_thread(
+                            coll("applications").find_one,
+                            {_k("application_id"): app_id},
+                            {"_id": 1},
+                        )
+                        if not exists:
+                            logger.info(
+                                "Status stream for %s closed: application no longer exists",
+                                app_id,
+                            )
+                            return
                     # Emit heartbeat every 1s to defeat Envoy/Istio buffering.
                     if heartbeat_counter % 2 == 0:
                         yield ": heartbeat\n\n"
@@ -629,6 +686,7 @@ async def get_timeline_context(app_id: str):
         "application_id": app.get("application_id"),
         "loan_amount": app.get("loan_amount"),
         "purchase_price": app.get("purchase_price"),
+        "down_payment": app.get("down_payment"),
         "product": app.get("product"),
         "borrower_names": app.get("borrower_names", []),
         "status": app.get("status"),
@@ -647,7 +705,11 @@ async def get_timeline_context(app_id: str):
         loan_amount = app.get("loan_amount", 0)
         _rate_str = os.getenv("CURRENT_5YR_FIXED_RATE", "0.0489")
         try:
-            approved_rate = float(_rate_str)
+            # Officer-modified terms win; older applications fall back to the
+            # environment's product rate.
+            approved_rate = float(app.get("interest_rate") or _rate_str)
+            if approved_rate <= 0:
+                raise ValueError("interest rate must be positive")
         except (ValueError, TypeError):
             approved_rate = 0.0489
         safe_app["approved_rate"] = approved_rate
@@ -717,7 +779,7 @@ async def applications_ws(websocket: WebSocket):
 
     Protocol:
     - On connect: server sends {"type": "snapshot", "applications": [...]}
-    - On DB change: server sends {"type": "change", "operation": "insert"|"update", "application": {...}}
+    - On DB change: server sends {"type": "change", "operation": "insert"|"update"|"delete", "application": {...}}
     - Client sends "ping" → server responds {"type": "pong"}
     - On error: server sends {"type": "error", "message": "..."} and closes with 1011
     - Server-side dead-client detection after 60s of no client messages
@@ -781,7 +843,7 @@ async def applications_ws(websocket: WebSocket):
         nonlocal stream
         MAX_RESUME_RETRIES = 3
         pipeline = [
-            {"$match": {"operationType": {"$in": ["insert", "update", "replace"]}}}
+            {"$match": {"operationType": {"$in": ["insert", "update", "replace", "delete"]}}}
         ]
         last_resume_token = None
         resume_retries = 0
@@ -846,27 +908,30 @@ async def applications_ws(websocket: WebSocket):
                 if change:
                     resume_retries = 0
                     last_resume_token = change.get("_id")
-                    doc = _read_app(change.get("fullDocument"))
-                    if doc and not doc.get("seed_complete"):
-                        serialized = application_service.serialize_doc(doc)
-                        await enqueue({
-                            "type": "change",
-                            "operation": change.get("operationType", "unknown"),
-                            "application": serialized,
-                        })
+                    message = _queue_change_message(change)
+                    if message:
+                        await enqueue(message)
                 else:
                     await asyncio.sleep(0.5)
 
             # Polling fallback (initial unavailability or mid-stream degradation)
             if use_polling:
-                seen: dict = {}
+                # Seed from the snapshot sent before this producer started so a
+                # deletion between snapshot and first poll is still emitted.
+                seen = {
+                    app["application_id"]: app.get("updated_at") or app.get("created_at")
+                    for app in initial_apps
+                    if app.get("application_id")
+                }
                 while not stop_event.is_set():
-                    apps = await asyncio.to_thread(application_service.list_applications)
+                    apps = await asyncio.to_thread(application_service.list_applications, limit=None)
+                    current_ids = set()
                     for app in apps:
                         app_id = app.get("application_id")
                         updated = app.get("updated_at") or app.get("created_at")
                         if not app_id:
                             continue
+                        current_ids.add(app_id)
                         prev = seen.get(app_id)
                         if prev != updated:
                             op = "insert" if prev is None else "update"
@@ -876,6 +941,13 @@ async def applications_ws(websocket: WebSocket):
                                 "operation": op,
                                 "application": app,
                             })
+                    for deleted_id in set(seen) - current_ids:
+                        seen.pop(deleted_id, None)
+                        await enqueue({
+                            "type": "change",
+                            "operation": "delete",
+                            "application": {"application_id": deleted_id},
+                        })
                     await asyncio.sleep(1.0)
         except Exception as e:
             logger.warning(f"Application queue WS producer error: {e}")
@@ -904,8 +976,8 @@ async def applications_ws(websocket: WebSocket):
     try:
         # Initial snapshot BEFORE we start the tasks so clients see it
         # synchronously on connect.
-        apps = await asyncio.to_thread(application_service.list_applications)
-        await websocket.send_json({"type": "snapshot", "applications": apps})
+        initial_apps = await asyncio.to_thread(application_service.list_applications, limit=None)
+        await websocket.send_json({"type": "snapshot", "applications": initial_apps})
 
         reader_task = asyncio.create_task(client_reader())
         producer_task = asyncio.create_task(change_producer())

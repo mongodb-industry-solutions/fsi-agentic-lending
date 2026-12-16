@@ -19,6 +19,21 @@ def test_create_application(client, mock_db):
     assert "application_id" in response.json()
 
 
+def test_create_application_rejects_unresettable_demo_session_id(client):
+    response = client.post("/api/applications", json={
+        "primary_name": "Test User",
+        "loan_amount": 500000,
+        "purchase_price": 600000,
+        "down_payment": 100000,
+        "property_address": "123 Test St",
+        "combined_income": 150000,
+        "primary_income": 150000,
+        "profile_id": "marcus-delgado",
+        "demo_session_id": "bad session",
+    })
+    assert response.status_code == 422
+
+
 def test_get_application_invalid_id(client):
     response = client.get("/api/applications/invalid-id")
     assert response.status_code == 400
@@ -30,6 +45,18 @@ def test_get_application_not_found(client, mock_db):
     assert response.status_code == 404
 
 
+def test_get_application_uses_operational_status_source(client, mock_db):
+    mock_db["applications"].find_one.return_value = {
+        "loansId": "APP-2026-00001",
+        "status": "UNDER_REVIEW",
+        "statusSource": "review",
+        "borrowerIds": [],
+    }
+    response = client.get("/api/applications/APP-2026-00001")
+    assert response.status_code == 200
+    assert response.json()["status"] == "review"
+
+
 def test_list_applications(client, mock_db):
     mock_cursor = MagicMock()
     mock_cursor.sort.return_value = mock_cursor
@@ -37,6 +64,31 @@ def test_list_applications(client, mock_db):
     mock_db["applications"].find.return_value = mock_cursor
     response = client.get("/api/applications")
     assert response.status_code == 200
+
+
+def test_queue_change_message_includes_delete_identity():
+    from routes.applications import _queue_change_message
+
+    message = _queue_change_message({
+        "operationType": "delete",
+        "documentKey": {"_id": "mongo-object-id"},
+    })
+    assert message == {
+        "type": "change",
+        "operation": "delete",
+        "application": {"_id": "mongo-object-id"},
+    }
+
+
+def test_list_applications_supports_uncapped_queue_reconciliation(client, mock_db):
+    mock_cursor = MagicMock()
+    mock_cursor.sort.return_value = mock_cursor
+    mock_cursor.skip.return_value = mock_cursor
+    mock_cursor.__iter__ = MagicMock(return_value=iter([]))
+    mock_db["applications"].find.return_value = mock_cursor
+    response = client.get("/api/applications?limit=0")
+    assert response.status_code == 200
+    mock_cursor.limit.assert_not_called()
 
 
 def test_attach_borrower_employment_uses_loan_order():

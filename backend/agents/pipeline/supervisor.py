@@ -76,7 +76,9 @@ def supervisor_node(state: LendFlowState, **kwargs) -> dict:
                 f"Observe mode: pausing before {natural_next} for officer review")
             return {"current_agent": "hitl_gate", "retry_count": 0, "pending_node": natural_next}
     elif autonomy == "suggest":
-        if natural_next == "complete" and state.get("decision") not in ("error", "decline"):
+        if (natural_next == "complete"
+                and state.get("decision") not in ("error", "decline")
+                and state.get("officer_final_decision") not in ("approve", "decline")):
             log_agent_activity(app_id, "supervisor", "autonomy_gate",
                 "Suggest mode: pausing for officer to review decision")
             natural_next = "hitl_gate"

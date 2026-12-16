@@ -306,7 +306,7 @@ Officers can:
 
 - **Approve** with optional conditions
 - **Decline** with reason (surfaces policy violations in Decision Summary)
-- **Modify and continue** — override loan amount, risk tier, or add conditions. Sends `modify_and_continue` action with `overrides` and `conditions` to the backend. On `loan_amount` override, `documents_verified`, `credit_pulled`, and `gather_attempts` reset to force fresh data gathering and re-underwriting.
+- **Modify and re-underwrite** — override loan amount or rate and add conditions. Sends `modify_and_continue` with `overrides` and `conditions` to the backend. A loan-amount override also derives the effective down payment from the unchanged purchase price; the selected rate is used for payments, GDS/TDS, and the stress test. Derived underwriting state resets to force fresh gathering and assessment. The returned outcome is authoritative: the application can approve, decline, or return to HITL when a trigger such as the unchanged purchase-price threshold still applies.
 - All decisions carry the reviewing officer's `officer_id` (the seeded Curtis Dean persona) for an immutable audit trail (written to `hitl_audit` collection). `hitl_gate` resolves the officer's name via `get_officer_display()` so the activity log and `status_detail` read "Approved by Curtis Dean (Loan Officer)."
 - HITL context is auto-fetched with risk metrics enriched from LangGraph checkpoint state
 - Checkpoint validation: backend checks for pending interrupts before resuming; seeded apps without checkpoints get direct status updates

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
-import { apiPost, apiGet, apiSSE, apiWebSocket } from '../../lib/api';
+import { apiPost, apiGet, apiGetOrThrow, apiSSE, apiWebSocket } from '../../lib/api';
 import { agentToStageIdx, WORKFLOW_STAGES } from './constants';
 import { SEED_DEMO_APPS, getDemoSeedDetail, isDemoSeed } from '../../lib/data/seedDemoApps';
 
@@ -27,7 +27,10 @@ function deriveWorkflowStateFromStatus(status) {
     return { phase: 'executing', stage: WORKFLOW_STAGES.length - 1, hitl: false, approved: true, approvalMode: 'auto' };
   }
   if (status === 'declined') {
-    return { phase: 'executing', stage: WORKFLOW_STAGES.length - 1, hitl: false, approved: true, approvalMode: 'declined' };
+    return { phase: 'executing', stage: WORKFLOW_STAGES.length - 1, hitl: false, approved: true, approvalMode: 'auto_declined' };
+  }
+  if (status === 'error' || status === 'hitl_error') {
+    return { phase: 'executing', stage: WORKFLOW_STAGES.length - 1, hitl: false, approved: true, approvalMode: 'error' };
   }
   return { phase: 'preview', stage: 0, hitl: false, approved: false, approvalMode: null };
 }
@@ -143,6 +146,7 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
   const snapshotReceived = useRef(false);
   const selectedAppRef = useRef(selectedApp);
   selectedAppRef.current = selectedApp;
+  const decisionStatusRef = useRef({ applicationId: null, status: null });
   const liveApplicationsRef = useRef(liveApplications);
   liveApplicationsRef.current = liveApplications;
   // Keep currentStageRef aligned with the committed state.
@@ -153,6 +157,13 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
   // is used instead of a find on `applicationsForDisplay`, which is declared
   // later in the hook (TDZ).
   const isSeedSelection = isDemoSeed(selectedApp);
+
+  const handleMissingSelection = useCallback((applicationId) => {
+    if (!applicationId || selectedAppRef.current !== applicationId) return;
+    addToast?.({ type: 'warning', title: 'Application Not Found', message: `${applicationId} is no longer available.` });
+    setSelectedApp(null);
+    setSelectedAppDetail(null);
+  }, [addToast]);
 
   // Advance the stage pointer and record its entry timestamp. All side
   // effects happen outside setState updaters to stay StrictMode-safe.
@@ -206,10 +217,18 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
 
     snapshotReceived.current = false;
     let pollInterval = null;
+    const reconcileApplications = (apps) => {
+      setLiveApplications(apps);
+      if (selectedAppRef.current
+        && !isDemoSeed(selectedAppRef.current)
+        && !apps.some((app) => app.application_id === selectedAppRef.current)) {
+        handleMissingSelection(selectedAppRef.current);
+      }
+    };
 
-    apiGet('/applications').then((apps) => {
-      if (Array.isArray(apps) && apps.length > 0 && !snapshotReceived.current) {
-        setLiveApplications(apps);
+    apiGet('/applications?limit=0').then((apps) => {
+      if (Array.isArray(apps) && !snapshotReceived.current) {
+        reconcileApplications(apps);
       }
     }).catch(() => {});
 
@@ -218,9 +237,23 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
         if (data.type === 'snapshot') {
           snapshotReceived.current = true;
           if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
-          setLiveApplications(data.applications ?? []);
+          const apps = data.applications ?? [];
+          reconcileApplications(apps);
         } else if (data.type === 'change' && snapshotReceived.current) {
           const app = data.application;
+          if (data.operation === 'delete' && app) {
+            const selected = liveApplicationsRef.current.find(
+              (item) => item.application_id === selectedAppRef.current,
+            );
+            setLiveApplications((prev) => prev.filter((item) => (
+              (app.application_id && item.application_id !== app.application_id)
+              || (app._id && item._id !== app._id)
+            )));
+            if (app.application_id === selectedAppRef.current || (app._id && selected?._id === app._id)) {
+              handleMissingSelection(selectedAppRef.current);
+            }
+            return;
+          }
           if (app) {
             setLiveApplications((prev) => {
               const idx = prev.findIndex((a) => a.application_id === app.application_id);
@@ -232,8 +265,12 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
               return [app, ...prev];
             });
             if (app.application_id === selectedAppRef.current) {
-              apiGet(`/applications/${app.application_id}`).then((detail) => {
-                if (detail) setSelectedAppDetail(detail);
+              apiGetOrThrow(`/applications/${app.application_id}`).then((detail) => {
+                if (detail && selectedAppRef.current === app.application_id) {
+                  setSelectedAppDetail(detail);
+                }
+              }).catch((err) => {
+                if (err?.status === 404) handleMissingSelection(app.application_id);
               });
             }
           }
@@ -243,9 +280,9 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
 
     pollInterval = setInterval(() => {
       if (snapshotReceived.current) { clearInterval(pollInterval); pollInterval = null; return; }
-      apiGet('/applications').then((apps) => {
+      apiGet('/applications?limit=0').then((apps) => {
         if (Array.isArray(apps) && !snapshotReceived.current) {
-          setLiveApplications(apps);
+          reconcileApplications(apps);
         }
       }).catch(() => {});
     }, 10000);
@@ -254,7 +291,7 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
       ws.close();
       if (pollInterval) clearInterval(pollInterval);
     };
-  }, [active]);
+  }, [active, handleMissingSelection]);
 
   useEffect(() => {
     if (!active) return;
@@ -274,10 +311,16 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
       setSelectedAppDetail(getDemoSeedDetail(selectedApp));
       return;
     }
-    apiGet(`/applications/${selectedApp}`).then((data) => {
-      setSelectedAppDetail(data);
+    let cancelled = false;
+    setSelectedAppDetail(null);
+    apiGetOrThrow(`/applications/${selectedApp}`).then((data) => {
+      if (!cancelled) setSelectedAppDetail(data);
+    }).catch((err) => {
+      if (cancelled) return;
+      if (err?.status === 404) handleMissingSelection(selectedApp);
     });
-  }, [selectedApp, isSeedSelection]);
+    return () => { cancelled = true; };
+  }, [selectedApp, isSeedSelection, handleMissingSelection]);
 
   // Merge the decorative seed apps ahead of the real queue for display + stats.
   // Kept separate from `liveApplications` so internal selection/WS-matching logic
@@ -374,15 +417,11 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
         const stageIdx = agentToStageIdx(entry.agent);
         if (stageIdx != null) advanceStage(stageIdx);
 
-        if (entry.agent === 'hitl_gate' && (entry.action === 'interrupt' || entry.action === 'hitl_waiting')) {
-          setHitlReached(true);
-          setHitlStartTime((prev) => prev || Date.now());
+        if (entry.kind === 'node_complete' && entry.output) {
+          setLiveAgentOutput((prev) => ({ ...prev, ...entry.output }));
         }
-        if (entry.action === 'pipeline_complete' || entry.kind === 'complete') {
-          setApproved((prev) => prev || true);
-          setHitlResolutionTime((prev) => prev || Date.now());
-          setApprovalDetails((prev) => prev || { mode: 'auto' });
-        }
+        // Completion is a progress event, not an approval decision. Queue
+        // status and the HITL response are the authoritative outcome sources.
       },
       {
         onConnect: () => { setStreamConnected(true); setStreamError(false); },
@@ -403,6 +442,7 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
   // ── Reset everything when selected app changes ─────────────────────────
   useEffect(() => {
     // Clear per-app state first
+    decisionStatusRef.current = { applicationId: selectedApp, status: null };
     setWorkflowStage(0);
     currentStageRef.current = 0;
     setHitlReached(false); setHitlStartTime(null); setHitlResolutionTime(null);
@@ -429,7 +469,7 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
 
     // "submitted" is the only state that starts in preview; everything else
     // starts in executing so the activity stream has a surface to render into.
-    if (status === 'submitted' || status === 'error') {
+    if (status === 'submitted') {
       setWorkflowPhase('preview');
       return;
     }
@@ -456,22 +496,52 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
   useEffect(() => {
     if (!selectedApp || !selectedQueueStatus) return;
     const derived = deriveWorkflowStateFromStatus(selectedQueueStatus);
+    const authoritative = decisionStatusRef.current;
+    if (authoritative.applicationId === selectedApp && authoritative.status) {
+      const finalStates = ['approved', 'declined', 'error', 'hitl_error'];
+      if (finalStates.includes(authoritative.status)) {
+        const postApprovalStates = ['closing', 'funded', 'active'];
+        const validTransition = selectedQueueStatus === authoritative.status
+          || (authoritative.status === 'approved' && postApprovalStates.includes(selectedQueueStatus));
+        if (!validTransition) return;
+      } else if (authoritative.status === 'review'
+        && ['submitted', 'processing', 'underwriting'].includes(selectedQueueStatus)) {
+        // A delayed queue event from before invoke() returned must not hide the
+        // second HITL that the authoritative response already confirmed.
+        return;
+      }
+    }
 
-    if (selectedQueueStatus === 'submitted' || selectedQueueStatus === 'error') {
-      // Don't force "preview" if the user already started the pipeline locally
+    if (selectedQueueStatus === 'submitted') {
+      // Don't force "preview" if the user already started the pipeline locally.
       return;
     }
 
     setWorkflowPhase(derived.phase);
     advanceStage(derived.stage);
+    setHitlReached(derived.hitl);
+    setApproved(derived.approved);
+
     if (derived.hitl) {
-      setHitlReached(true);
       setHitlStartTime((prev) => prev || Date.now());
-    }
-    if (derived.approved) {
-      setApproved(true);
+      setHitlResolutionTime(null);
+      setApprovalDetails(null);
+    } else if (derived.approved) {
+      setHitlStartTime(null);
       setHitlResolutionTime((prev) => prev || Date.now());
-      setApprovalDetails((prev) => prev || { mode: derived.approvalMode });
+      setApprovalDetails((prev) => {
+        // A decline/error must never retain an earlier approval mode. Approved
+        // modified terms retain their officer-reviewed attribution.
+        if (derived.approvalMode === 'auto_declined') {
+          return prev?.mode === 'declined' ? prev : { mode: 'auto_declined' };
+        }
+        if (derived.approvalMode !== 'auto') return { mode: derived.approvalMode };
+        return ['modified', 'recommended', 'manual'].includes(prev?.mode) ? prev : { mode: 'auto' };
+      });
+    } else {
+      setHitlStartTime(null);
+      setHitlResolutionTime(null);
+      setApprovalDetails(null);
     }
   }, [selectedApp, selectedQueueStatus, advanceStage]);
 
@@ -494,15 +564,97 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
 
   const selectedAppData = liveApplications.find((a) => a.application_id === selectedApp);
 
+  const applyDecisionResponse = useCallback((result, details = {}, applicationId) => {
+    if (!result?.status || !applicationId) return false;
+    if (selectedAppRef.current !== applicationId) return false;
+    if (result.application_id && result.application_id !== applicationId) return false;
+
+    decisionStatusRef.current = { applicationId, status: result.status };
+    setSelectedAppDetail((prev) => ({
+      ...(prev || {}),
+      status: result.status,
+      status_detail: result.status_detail || prev?.status_detail,
+      ...(result.loan_amount != null ? { loan_amount: result.loan_amount } : {}),
+      ...(result.down_payment != null ? { down_payment: result.down_payment } : {}),
+      ...(result.interest_rate != null ? { interest_rate: result.interest_rate } : {}),
+    }));
+    setWorkflowPhase('executing');
+
+    if (result.hitl_pending || result.status === 'review' || result.status === 'pending_review') {
+      setApproved(false);
+      setApprovalDetails(null);
+      setHitlReached(true);
+      setHitlStartTime((prev) => prev || Date.now());
+      setHitlResolutionTime(null);
+      setWorkflowStage(2);
+      currentStageRef.current = Math.max(currentStageRef.current, 2);
+      return true;
+    }
+
+    if (result.status === 'approved') {
+      setHitlReached(false);
+      setHitlStartTime(null);
+      setApproved(true);
+      setWorkflowStage(WORKFLOW_STAGES.length - 1);
+      currentStageRef.current = WORKFLOW_STAGES.length - 1;
+      setHitlResolutionTime(Date.now());
+      setApprovalDetails({
+        ...details,
+        mode: details.mode === 'declined' ? 'recommended' : (details.mode || 'recommended'),
+      });
+      return true;
+    }
+
+    if (result.status === 'declined') {
+      setHitlReached(false);
+      setHitlStartTime(null);
+      setApproved(true);
+      setWorkflowStage(WORKFLOW_STAGES.length - 1);
+      currentStageRef.current = WORKFLOW_STAGES.length - 1;
+      setHitlResolutionTime(Date.now());
+      setApprovalDetails({ mode: details.mode === 'modified' ? 'auto_declined' : 'declined' });
+      return true;
+    }
+
+    if (result.status === 'error' || result.status === 'hitl_error') {
+      setHitlReached(false);
+      setApproved(true);
+      setApprovalDetails({ mode: 'error', statusDetail: result.status_detail });
+      setHitlResolutionTime(Date.now());
+      return true;
+    }
+
+    setApproved(false);
+    setApprovalDetails(null);
+    setHitlReached(false);
+    setHitlStartTime(null);
+    setHitlResolutionTime(null);
+    setWorkflowStage(0);
+    currentStageRef.current = 0;
+    return true;
+  }, []);
+
   const handleApprove = useCallback(async (details) => {
-    if (!selectedApp) return;
+    const decisionAppId = selectedApp;
+    if (!decisionAppId) return;
     const appName = selectedAppDetail?.borrower_names?.length
       ? selectedAppDetail.borrower_names.join(' & ')
       : selectedAppData?.name || 'Application';
 
     if (details?.mode === 'modified') {
-      addToast({ type: 'info', title: 'Submitting Modifications...', message: 'Sending updated terms to agent pipeline.' });
-      const modResult = await apiPost(`/hitl/${selectedApp}/decision`, {
+      addToast({ type: 'info', title: 'Re-underwriting...', message: 'Applying updated terms and running a fresh assessment.' });
+      decisionStatusRef.current = { applicationId: decisionAppId, status: 'processing' };
+      setLiveAgentOutput({});
+      setApproved(false);
+      setApprovalDetails(null);
+      setHitlReached(false);
+      setHitlStartTime(null);
+      setHitlResolutionTime(null);
+      setWorkflowStage(0);
+      currentStageRef.current = 0;
+      stageTimestampsRef.current = {};
+      setStageTimestamps({});
+      const modResult = await apiPost(`/hitl/${decisionAppId}/decision`, {
         action: 'modify_and_continue',
         officer_notes: details.conditions || 'Modified terms',
         officer_id: officer?.officer_id || 'officer-001',
@@ -513,52 +665,72 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
         },
       });
       if (modResult) {
-        setHitlReached(false); setHitlStartTime(null); setHitlResolutionTime(null);
-        setApproved(false);
-        setApprovalDetails(null);
-        // Activity SSE stays open — no need to reconnect
-        addToast({ type: 'info', title: 'Modifications Applied', message: 'Agent re-running underwriting with updated terms.' });
+        const applied = applyDecisionResponse(modResult, details, decisionAppId);
+        if (!applied) return modResult;
+        if (modResult.hitl_pending || modResult.status === 'review') {
+          addToast({
+            type: 'warning',
+            title: 'Review Still Required',
+            message: modResult.status_detail || 'Re-underwriting completed; officer review is still required.',
+          });
+        } else if (modResult.status === 'approved') {
+          addToast({ type: 'success', title: 'Application Approved', message: 'Re-underwriting completed with the modified terms.' });
+        } else if (modResult.status === 'declined') {
+          addToast({ type: 'warning', title: 'Application Declined', message: modResult.status_detail || 'Re-underwriting resulted in a decline.' });
+        } else {
+          addToast({ type: 'info', title: 'Re-underwriting', message: 'The pipeline is processing the modified terms.' });
+        }
       } else {
+        if (selectedAppRef.current !== decisionAppId) return modResult;
+        decisionStatusRef.current = { applicationId: decisionAppId, status: 'review' };
+        setHitlReached(true);
+        setHitlStartTime((prev) => prev || Date.now());
+        setWorkflowStage(2);
+        currentStageRef.current = 2;
         addToast({ type: 'error', title: 'Modification Failed', message: 'Could not apply modified terms. Please try again.' });
       }
-      return;
+      return modResult;
     }
 
     const rate = details?.rate || '';
     const suffix = details?.conditions ? ` · Conditions: ${details.conditions}` : '';
     addToast({ type: 'info', title: 'Processing Approval...', message: `Submitting decision for ${appName}.` });
 
-    const result = await apiPost(`/hitl/${selectedApp}/decision`, {
+    const result = await apiPost(`/hitl/${decisionAppId}/decision`, {
       action: 'approve',
       officer_notes: details?.conditions || 'Approved after manual review',
       officer_id: officer?.officer_id || 'officer-001',
       conditions: details?.conditions ? [details.conditions] : [],
-      overrides: {
-        ...(details?.rate ? { rate: parseFloat(details.rate) } : {}),
-        ...(details?.loanAmount ? { loan_amount: details.loanAmount } : {}),
-      },
+      // Approve uses the current recommended terms. Changed terms must go
+      // through modify_and_continue so they are persisted and re-underwritten.
+      overrides: {},
     });
 
     if (result) {
-      setApproved(true);
-      setWorkflowStage(WORKFLOW_STAGES.length - 1);
-      currentStageRef.current = WORKFLOW_STAGES.length - 1;
-      setHitlResolutionTime(Date.now());
-      setApprovalDetails(details || { mode: 'recommended' });
-      addToast({ type: 'success', title: 'Loan Approved', message: `${rate ? `@ ${rate} ` : ''}for ${appName}.${suffix}` });
+      const applied = applyDecisionResponse(result, details || { mode: 'recommended' }, decisionAppId);
+      if (!applied) return result;
+      if (result.status === 'approved') {
+        addToast({ type: 'success', title: 'Loan Approved', message: `${rate ? `@ ${rate} ` : ''}for ${appName}.${suffix}` });
+      } else if (result.hitl_pending || result.status === 'review') {
+        addToast({ type: 'warning', title: 'Review Still Required', message: result.status_detail || 'The application still requires officer review.' });
+      } else {
+        addToast({ type: 'info', title: 'Decision Submitted', message: result.status_detail || `Current status: ${result.status}` });
+      }
     } else {
       addToast({ type: 'error', title: 'Approval Failed', message: 'Could not process approval. Please try again.' });
     }
-  }, [addToast, selectedApp, selectedAppDetail, selectedAppData, officer]);
+    return result;
+  }, [addToast, selectedApp, selectedAppDetail, selectedAppData, officer, applyDecisionResponse]);
 
   const handleDecline = useCallback(async () => {
+    const decisionAppId = selectedApp;
     const appName = selectedAppDetail?.borrower_names?.length
       ? selectedAppDetail.borrower_names.join(' & ')
       : selectedAppData?.name || 'Application';
 
-    if (selectedApp) {
+    if (decisionAppId) {
       addToast({ type: 'info', title: 'Processing...', message: `Declining ${appName}.` });
-      const result = await apiPost(`/hitl/${selectedApp}/decision`, {
+      const result = await apiPost(`/hitl/${decisionAppId}/decision`, {
         action: 'decline',
         officer_notes: 'Declined after manual review',
         officer_id: officer?.officer_id || 'officer-001',
@@ -567,28 +739,19 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
       });
 
       if (result) {
-        setApproved(true);
-        setWorkflowStage(WORKFLOW_STAGES.length - 1);
-        currentStageRef.current = WORKFLOW_STAGES.length - 1;
-        setHitlResolutionTime(Date.now());
-        setApprovalDetails({ mode: 'declined' });
-        addToast({ type: 'warning', title: 'Application Declined', message: `${appName} — declined after manual review.` });
+        const applied = applyDecisionResponse(result, { mode: 'declined' }, decisionAppId);
+        if (!applied) return result;
+        if (result.status === 'declined') {
+          addToast({ type: 'warning', title: 'Application Declined', message: `${appName} — declined after manual review.` });
+        } else {
+          addToast({ type: 'info', title: 'Decision Submitted', message: result.status_detail || `Current status: ${result.status}` });
+        }
       } else {
         addToast({ type: 'error', title: 'Decline Failed', message: 'Could not process decline. Please try again.' });
       }
+      return result;
     }
-  }, [addToast, selectedApp, selectedAppDetail, selectedAppData, officer]);
-
-  // Compatibility shim — LoanOfficerDashboard calls this on each activity entry
-  // render. Stage progression is now handled in the hoisted SSE effect, so this
-  // only needs to set HITL state on gate events for good measure.
-  const handleAgentEvent = useCallback((entry) => {
-    if (!entry) return;
-    if (entry.agent === 'hitl_gate' && entry.action === 'interrupt') {
-      setHitlReached(true);
-      setHitlStartTime((prev) => prev || Date.now());
-    }
-  }, []);
+  }, [addToast, selectedApp, selectedAppDetail, selectedAppData, officer, applyDecisionResponse]);
 
   return {
     selectedApp,
@@ -616,6 +779,5 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
 
     handleApprove,
     handleDecline,
-    handleAgentEvent,
   };
 }

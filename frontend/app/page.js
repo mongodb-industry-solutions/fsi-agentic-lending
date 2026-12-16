@@ -33,7 +33,7 @@ export default function Home() {
       <Header activeScreen={activeScreen} onScreenChange={handleScreenChange} onInfoOpen={() => setInfoWizardOpen(true)} />
       <main className="app-main" style={{ paddingTop: 52 }}>
         <div className="screen-content" style={{ display: activeScreen === 'borrower' ? 'block' : 'none' }}>
-          <ErrorBoundary><BorrowerPortal /></ErrorBoundary>
+          <ErrorBoundary><BorrowerPortal active={activeScreen === 'borrower'} /></ErrorBoundary>
         </div>
         <div className="screen-content" style={{ display: activeScreen === 'officer' ? 'block' : 'none' }}>
           <ErrorBoundary><LoanOfficerDashboard active={activeScreen === 'officer'} /></ErrorBoundary>

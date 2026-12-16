@@ -6,6 +6,7 @@ from db.mdb import coll
 from db.collections_config import resolve
 from db.storage_mapping import from_storage, storage_key, to_storage
 from services.application_service import (
+    get_credit_reports_for_application,
     read_loan,
     update_application_status as _update_application_status,
 )
@@ -37,36 +38,19 @@ def get_application_documents(application_id: str) -> list[dict]:
 
 
 def get_credit_reports(application_id: str) -> list[dict]:
-    """Fetch credit reports for all borrowers on an application."""
+    """Fetch this application's deterministic report for each borrower."""
     stored = coll("applications").find_one({_k("application_id"): application_id})
     if not stored:
         return []
-
     borrower_ids = from_storage("applications", stored).get("borrower_ids", [])
-    cr_k = lambda f: storage_key("credit_reports", f)  # noqa: E731
-    fields = ("borrower_name", "score", "accounts", "total_outstanding",
-              "payment_history", "inquiries", "derogatory_items", "borrower_id")
-    projection = {cr_k(f): 1 for f in fields}
-    projection["_id"] = 0
-    reports = [
-        from_storage("credit_reports", r)
-        for r in coll("credit_reports").find(
-            {cr_k("borrower_id"): {"$in": borrower_ids}}, projection
-        )
-    ]
-
-    sorted_reports = []
-    for bid in borrower_ids:
-        match = next((r for r in reports if r.get("borrower_id") == bid), None)
-        if match:
-            sorted_reports.append(match)
-    return sorted_reports
+    return get_credit_reports_for_application(application_id, borrower_ids)
 
 
 def get_application_summary(application_id: str) -> dict:
     """Get application summary including income, property, loan details."""
     fields = ("application_id", "borrower_names", "loan_amount", "purchase_price",
-              "down_payment", "product", "property", "income_summary")
+              "down_payment", "interest_rate", "existing_monthly_debt",
+              "product", "property", "income_summary")
     projection = {_k(f): 1 for f in fields}
     projection["_id"] = 0
     projection["statusSource"] = 1
@@ -110,8 +94,39 @@ def run_risk_aggregation(application_id: str) -> dict:
 
         {"$lookup": {
             "from": cr_from,
-            "localField": _k("borrower_ids") + ".customerId",
-            "foreignField": storage_key("credit_reports", "borrower_id"),
+            "let": {
+                "borrower_ids": "$" + _k("borrower_ids") + ".customerId",
+                "app_id": "$" + _k("application_id"),
+            },
+            "pipeline": [
+                {"$match": {"$expr": {"$and": [
+                    {"$in": [
+                        "$" + storage_key("credit_reports", "borrower_id"),
+                        "$$borrower_ids",
+                    ]},
+                    {"$or": [
+                        {"$eq": [
+                            "$" + storage_key("credit_reports", "application_id"),
+                            "$$app_id",
+                        ]},
+                        {"$not": [{"$ifNull": [
+                            "$" + storage_key("credit_reports", "application_id"),
+                            None,
+                        ]}]},
+                    ]},
+                ]}}},
+                {"$addFields": {
+                    "session_priority": {"$cond": [
+                        {"$eq": [
+                            "$" + storage_key("credit_reports", "application_id"),
+                            "$$app_id",
+                        ]},
+                        0,
+                        1,
+                    ]},
+                }},
+                {"$sort": {"session_priority": 1, "_id": 1}},
+            ],
             "as": "credit_data",
         }},
 

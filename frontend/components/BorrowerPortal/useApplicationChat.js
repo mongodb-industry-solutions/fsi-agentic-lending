@@ -21,7 +21,7 @@ const STATUS_MILESTONES = {
   active: { key: 'funded', text: 'Your loan is now active.' },
 };
 
-export function useApplicationChat(applicationId, applicationStatus) {
+export function useApplicationChat(applicationId, applicationStatus, active = true) {
   const [messages, setMessages] = useState(() => [createWelcomeMessage()]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
@@ -88,7 +88,7 @@ export function useApplicationChat(applicationId, applicationStatus) {
   }, [applicationId]);
 
   const fetchInterventions = useCallback(() => {
-    if (!applicationId) return;
+    if (!applicationId || !active) return;
     apiGet(`/chat/${applicationId}/interventions`).then(data => {
       if (data?.interventions) {
         setInterventions(prev => {
@@ -100,13 +100,14 @@ export function useApplicationChat(applicationId, applicationStatus) {
         });
       }
     });
-  }, [applicationId]);
+  }, [applicationId, active]);
 
   useEffect(() => {
+    if (!active) return;
     fetchInterventions();
     const interval = setInterval(fetchInterventions, 8000);
     return () => clearInterval(interval);
-  }, [fetchInterventions]);
+  }, [fetchInterventions, active]);
 
   const resolveIntervention = useCallback(async (id) => {
     setResolvingId(id);

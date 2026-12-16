@@ -174,7 +174,6 @@ export default function LoanOfficerDashboard({ active = true }) {
     stageTimestamps,
     handleApprove,
     handleDecline,
-    handleAgentEvent,
     activityEvents,
     streamConnected,
     streamError,
@@ -201,7 +200,8 @@ export default function LoanOfficerDashboard({ active = true }) {
       };
       return seedBadges[selectedAppStatus] || null;
     }
-    if (approved && approvalDetails?.mode === 'declined') return { label: 'Declined', bg: 'var(--danger-dim)', color: 'var(--danger)' };
+    if (approved && approvalDetails?.mode === 'error') return { label: 'Error', bg: 'var(--danger-dim)', color: 'var(--danger)' };
+    if (approved && ['declined', 'auto_declined'].includes(approvalDetails?.mode)) return { label: 'Declined', bg: 'var(--danger-dim)', color: 'var(--danger)' };
     if (approved) return { label: 'Approved', bg: 'var(--success-dim)', color: 'var(--success)' };
     if (hitlReached) return { label: 'Awaiting Review', bg: 'var(--hitl-amber-dim)', color: 'var(--hitl-amber)' };
     if (selectedAppStatus === 'error') return { label: 'Error', bg: 'var(--danger-dim)', color: 'var(--danger)' };
@@ -511,7 +511,6 @@ export default function LoanOfficerDashboard({ active = true }) {
           />
           <AgentActivityLog
             onEvent={(entry) => {
-              handleAgentEvent(entry);
               setLastCorrelatedEvent({ ...entry, _correlationTs: Date.now() });
               // Canvas highlight sync
               const agentName = (entry.agent || '').toLowerCase();

@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { spacing } from '@leafygreen-ui/tokens';
-import { apiSSE, apiGet, apiPost } from '../../lib/api';
+import { apiGet, apiPost } from '../../lib/api';
 import { STAGES, STATUS_TO_STAGE } from './statusTrackerConstants';
 import { SavingsSummary } from './SavingsSummary';
 import { TimelineStageCard } from './TimelineStageCard';
@@ -264,10 +264,18 @@ function ActionNeededBanner({ actions, onProvide, provideState, provideLog }) {
   );
 }
 
-export default function StatusTracker({ onNotification, applicationId, applicationData, onOpenChat, onDocumentUploaded }) {
+export default function StatusTracker({
+  onNotification,
+  applicationId,
+  applicationData,
+  applicationStatus = 'submitted',
+  statusConnection = 'connecting',
+  active = true,
+  onOpenChat,
+  onDocumentUploaded,
+}) {
   const [activeStage, setActiveStage] = useState(0);
   const [timestamps, setTimestamps] = useState([]);
-  const [sseConnected, setSseConnected] = useState(false);
   const [isDeclined, setIsDeclined] = useState(false);
   const [timelineCtx, setTimelineCtx] = useState(null);
   // idle | uploading | extracting | processing | done | error
@@ -305,69 +313,37 @@ export default function StatusTracker({ onNotification, applicationId, applicati
     }
   }, [sendNotification]);
 
-  // SSE connection for real-time backend status, with REST polling fallback.
+  // BorrowerPortal owns the status SSE and REST fallback. This component only
+  // translates the resulting status into timeline milestones.
   useEffect(() => {
-    if (!applicationId) return;
     setIsDeclined(false);
     stageIdxRef.current = 0;
     setActiveStage(0);
     setTimestamps([]);
-    let sseAlive = false;
-    let pollInterval = null;
+    setTimelineCtx(null);
+  }, [applicationId]);
 
-    const source = apiSSE(
-      `/applications/${applicationId}/status`,
-      (event) => {
-        sseAlive = true;
-        setSseConnected(true);
-        if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
-
-        if (event.type === 'status' && event.status) {
-          applyStatus(event.status);
-        }
-      }
-    );
-
-    apiGet(`/applications/${applicationId}`).then((app) => {
-      if (app?.status) {
-        setSseConnected(true);
-        applyStatus(app.status);
-      }
-    }).catch(() => {});
-
-    pollInterval = setInterval(() => {
-      if (sseAlive) { clearInterval(pollInterval); pollInterval = null; return; }
-      apiGet(`/applications/${applicationId}`).then((app) => {
-        if (app?.status) {
-          setSseConnected(true);
-          applyStatus(app.status);
-        }
-      }).catch(() => {});
-    }, 5000);
-
-    return () => {
-      source?.close();
-      if (pollInterval) clearInterval(pollInterval);
-    };
-  }, [applicationId, applyStatus]);
+  useEffect(() => {
+    applyStatus(applicationStatus);
+  }, [applicationId, applicationStatus, applyStatus]);
 
   // Fetch borrower-safe timeline context — debounced re-fetch as stages advance.
   // Generation guard: a stale response from a previous applicationId must not
   // overwrite the freshly-fetched context after a borrower switch.
   const ctxGenRef = useRef(0);
   const refreshTimelineCtx = useCallback(() => {
-    if (!applicationId) return;
+    if (!applicationId || !active) return;
     const gen = ++ctxGenRef.current;
     apiGet(`/applications/${applicationId}/timeline-context`).then(
       (data) => { if (mountedRef.current && ctxGenRef.current === gen && data) setTimelineCtx(data); }
     ).catch(() => {});
-  }, [applicationId]);
+  }, [applicationId, active]);
 
   useEffect(() => {
-    if (!applicationId) return;
+    if (!applicationId || !active) return;
     const timer = setTimeout(refreshTimelineCtx, activeStage === 0 ? 0 : 250);
     return () => clearTimeout(timer);
-  }, [applicationId, activeStage, refreshTimelineCtx]);
+  }, [applicationId, activeStage, active, refreshTimelineCtx]);
 
   // Reset the provide-info flow when switching applications.
   useEffect(() => {
@@ -497,23 +473,29 @@ export default function StatusTracker({ onNotification, applicationId, applicati
     }
   }, [stageContext.pendingActions]);
 
+  const isError = applicationStatus === 'error' || applicationStatus === 'hitl_error';
+
   // "Approved" (positive/complete state) is reached at the Decision milestone,
   // not only at Funded — so the approval summary shows as soon as it's approved.
-  const isApproved = !isDeclined && activeStage >= STATUS_TO_STAGE.approved;
+  const isApproved = !isDeclined && !isError && activeStage >= STATUS_TO_STAGE.approved;
   const currentStage = STAGES[activeStage];
 
-  const statusLabel = isDeclined
-    ? 'Not Approved'
-    : activeStage >= STATUS_TO_STAGE.funded
-      ? 'Funded'
-      : isApproved
-        ? 'Approved'
-        : 'In Progress';
-  const statusColor = isDeclined ? 'var(--danger)' : isApproved ? 'var(--success)' : 'var(--mongo)';
+  const statusLabel = isError
+    ? 'Processing Error'
+    : isDeclined
+      ? 'Not Approved'
+      : activeStage >= STATUS_TO_STAGE.funded
+        ? 'Funded'
+        : isApproved
+          ? 'Approved'
+          : 'In Progress';
+  const statusColor = isDeclined || isError ? 'var(--danger)' : isApproved ? 'var(--success)' : 'var(--mongo)';
 
-  const currentAgentStatus = currentStage?.getAgentStatus
-    ? currentStage.getAgentStatus(stageContext)
-    : 'We’re reviewing your application.';
+  const currentAgentStatus = isError
+    ? 'We couldn’t complete the latest processing step. Please try again later.'
+    : currentStage?.getAgentStatus
+      ? currentStage.getAgentStatus(stageContext)
+      : 'We’re reviewing your application.';
 
   // Prefer backend data over stale form data for summary card
   const displayName = stageContext.borrowerNames?.length > 0
@@ -527,7 +509,7 @@ export default function StatusTracker({ onNotification, applicationId, applicati
   const assistantColor = isApproved ? 'var(--success)' : 'var(--agent-cyan)';
   const assistantBg = isApproved ? 'var(--success-dim)' : 'var(--agent-cyan-dim)';
 
-  if (!sseConnected) {
+  if (statusConnection === 'connecting') {
     return (
       <div style={{ flex: 1, overflowY: 'auto', padding: `20px ${spacing[4]}px` }}>
         <div style={{
@@ -603,6 +585,24 @@ export default function StatusTracker({ onNotification, applicationId, applicati
 
   return (
     <div style={{ flex: 1, overflowY: 'auto', padding: `20px ${spacing[4]}px` }}>
+      {statusConnection === 'retrying' && (
+        <div role="status" style={{
+          marginBottom: spacing[3], padding: spacing[2], borderRadius: 6,
+          background: 'var(--hitl-amber-dim)', color: 'var(--hitl-amber)',
+          fontSize: 12, lineHeight: 1.5,
+        }}>
+          Connection interrupted. Reconnecting and checking for updates…
+        </div>
+      )}
+      {isError && (
+        <div role="alert" style={{
+          marginBottom: spacing[3], padding: spacing[2], borderRadius: 6,
+          background: 'var(--danger-dim)', color: 'var(--danger)',
+          fontSize: 12, lineHeight: 1.5,
+        }}>
+          The latest processing step failed. Your application details are preserved; please try again later.
+        </div>
+      )}
       {/* Summary card */}
       <div style={{
         padding: spacing[3],

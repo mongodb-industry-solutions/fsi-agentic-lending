@@ -79,7 +79,10 @@ class ApplicationCreateRequest(BaseModel):
     annual_property_tax: float = 0
     existing_monthly_debt: float = 0
     profile_id: Optional[str] = None
-    demo_session_id: Optional[str] = None
+    demo_session_id: Optional[str] = Field(
+        None, min_length=1, max_length=128,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$",
+    )
 
 
 class ApplicationResponse(BaseModel):

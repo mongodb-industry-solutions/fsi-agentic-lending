@@ -12,7 +12,7 @@ import NotificationToast, {
   useToasts,
 } from '../NotificationToast/NotificationToast';
 import ContextualBanner from '../educational/ContextualBanner';
-import { apiPost, apiGet, apiSSE } from '../../lib/api';
+import { apiPost, apiGetOrThrow, apiSSE } from '../../lib/api';
 
 function getDemoSessionId() {
   if (typeof window === 'undefined') return '';
@@ -193,7 +193,7 @@ function SubmittingOverlay({ currentStep, applicationId }) {
   );
 }
 
-export default function BorrowerPortal() {
+export default function BorrowerPortal({ active = true }) {
   const [phase, setPhase] = useState('select');
   const [borrowerProfile, setBorrowerProfile] = useState(null);
   const [applicationId, setApplicationId] = useState(null);
@@ -202,6 +202,8 @@ export default function BorrowerPortal() {
   const [submitStep, setSubmitStep] = useState(0);
   const [applicationStatus, setApplicationStatus] =
     useState('submitted');
+  const [statusConnection, setStatusConnection] = useState('connecting');
+  const [missingApplicationId, setMissingApplicationId] = useState(null);
   const [submittedApps, setSubmittedApps] = useState({});
   const statusSourceRef = useRef(null);
   const chatColumnRef = useRef(null);
@@ -242,7 +244,7 @@ export default function BorrowerPortal() {
       sessionStorage.setItem('lendflow_phase', 'tracking');
       sessionStorage.setItem('lendflow_app_id', applicationId);
       if (borrowerProfile) sessionStorage.setItem('lendflow_borrower', JSON.stringify(borrowerProfile));
-    } else if (phase === 'select') {
+    } else if (phase === 'select' || phase === 'not_found') {
       sessionStorage.removeItem('lendflow_phase');
       sessionStorage.removeItem('lendflow_app_id');
       sessionStorage.removeItem('lendflow_borrower');
@@ -269,45 +271,99 @@ export default function BorrowerPortal() {
     });
   }, [applicationStatus, borrowerProfile, applicationId]);
 
+  const handleMissingApplication = useCallback((missingId) => {
+    if (statusSourceRef.current) {
+      statusSourceRef.current.close();
+      statusSourceRef.current = null;
+    }
+    setSubmittedApps((prev) => Object.fromEntries(
+      Object.entries(prev).filter(([, entry]) => entry.applicationId !== missingId),
+    ));
+    setMissingApplicationId(missingId);
+    setApplicationId(null);
+    setApplicationStatus('submitted');
+    setStatusConnection('not_found');
+    setPhase('not_found');
+  }, []);
+
   useEffect(() => {
-    if (!applicationId) return;
+    if (!applicationId || !active || phase !== 'tracking') return;
+    let cancelled = false;
     let sseAlive = false;
+    let requestInFlight = false;
     let pollInterval = null;
+
+    const fetchStatus = async () => {
+      if (cancelled || requestInFlight) return;
+      requestInFlight = true;
+      try {
+        const app = await apiGetOrThrow(`/applications/${applicationId}`);
+        if (cancelled) return;
+        if (app?.status) setApplicationStatus(app.status);
+        setStatusConnection(sseAlive ? 'live' : 'polling');
+      } catch (err) {
+        if (cancelled) return;
+        if (err?.status === 404) {
+          handleMissingApplication(applicationId);
+        } else {
+          // Network and 5xx failures are transient: retain the saved ID and
+          // keep the bounded five-second REST fallback active.
+          setStatusConnection('retrying');
+        }
+      } finally {
+        requestInFlight = false;
+      }
+    };
 
     const source = apiSSE(
       `/applications/${applicationId}/status`,
       (data) => {
-        sseAlive = true;
-        if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
-        if (data.status) setApplicationStatus(data.status);
+        if (cancelled) return;
+        if (data.type === 'not_found') {
+          handleMissingApplication(applicationId);
+          return;
+        }
+        if (data.status) {
+          sseAlive = true;
+          setStatusConnection('live');
+          setApplicationStatus(data.status);
+        }
       },
-      () => {},
+      {
+        onError: () => {
+          sseAlive = false;
+          if (!cancelled) setStatusConnection('retrying');
+        },
+        onClose: () => {
+          sseAlive = false;
+          if (!cancelled) setStatusConnection('retrying');
+        },
+      },
     );
     statusSourceRef.current = source;
 
-    apiGet(`/applications/${applicationId}`).then((app) => {
-      if (app?.status) setApplicationStatus(app.status);
-    }).catch(() => {});
-
-    pollInterval = setInterval(() => {
-      if (sseAlive) { clearInterval(pollInterval); pollInterval = null; return; }
-      apiGet(`/applications/${applicationId}`).then((app) => {
-        if (app?.status) setApplicationStatus(app.status);
-      }).catch(() => {});
-    }, 5000);
+    fetchStatus();
+    // Keep a lightweight REST safety net even after SSE connects. Established
+    // streams can later drop or close after a reset; the first SSE message is
+    // not proof that the connection will remain healthy forever.
+    pollInterval = setInterval(fetchStatus, 5000);
 
     return () => {
-      if (statusSourceRef.current) statusSourceRef.current.close();
+      cancelled = true;
+      source.close();
+      if (statusSourceRef.current === source) statusSourceRef.current = null;
       if (pollInterval) clearInterval(pollInterval);
     };
-  }, [applicationId]);
+  }, [applicationId, active, phase, handleMissingApplication]);
 
   const handleResumeTracking = useCallback((profileId) => {
     const entry = submittedApps[profileId];
     if (!entry) return;
+    setMissingApplicationId(null);
     setBorrowerProfile(entry.borrowerProfile);
     setApplicationId(entry.applicationId);
     setApplicationStatus(entry.lastKnownStatus || 'submitted');
+    setStatusConnection('connecting');
     setPhase('tracking');
   }, [submittedApps]);
 
@@ -323,6 +379,7 @@ export default function BorrowerPortal() {
   const handleBackToSelect = useCallback(() => {
     setBorrowerProfile(null);
     setApplicationId(null);
+    setMissingApplicationId(null);
     setPhase('select');
   }, []);
 
@@ -333,8 +390,10 @@ export default function BorrowerPortal() {
       statusSourceRef.current = null;
     }
     setApplicationStatus('submitted');
+    setStatusConnection('connecting');
     setApplicationId(null);
     setBorrowerProfile(null);
+    setMissingApplicationId(null);
     setPhase('select');
   }, []);
 
@@ -380,6 +439,8 @@ export default function BorrowerPortal() {
       }
 
       if (result.application_id) {
+        setMissingApplicationId(null);
+        setStatusConnection('connecting');
         setApplicationId(result.application_id);
         setSubmitStep(1);
 
@@ -456,6 +517,36 @@ export default function BorrowerPortal() {
     );
   }
 
+  if (phase === 'not_found') {
+    return (
+      <div style={{
+        minHeight: 'calc(100vh - 52px)', display: 'flex', alignItems: 'center',
+        justifyContent: 'center', padding: 24, background: 'var(--bg-void)',
+      }}>
+        <div role="alert" style={{
+          maxWidth: 520, padding: 32, textAlign: 'center', borderRadius: 12,
+          border: '1px solid var(--border-base)', background: 'var(--bg-surface)',
+        }}>
+          <h2 style={{ margin: '0 0 12px', color: 'var(--text-primary)' }}>Application not found</h2>
+          <p style={{ margin: 0, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+            {missingApplicationId ? `${missingApplicationId} is no longer available. ` : 'This application is no longer available. '}
+            It may have been removed when its demo session was reset.
+          </p>
+          <button
+            type="button"
+            onClick={handleChangeBorrower}
+            style={{
+              marginTop: 24, padding: '10px 18px', border: 'none', borderRadius: 6,
+              background: 'var(--mongo)', color: '#fff', cursor: 'pointer', fontWeight: 600,
+            }}
+          >
+            Return to borrower selection
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (phase === 'tracking') {
     return (
       <div
@@ -498,10 +589,13 @@ export default function BorrowerPortal() {
 
         {/* Upper zone: existing 3-column layout */}
         <div style={{ flex: 1, display: 'flex', minHeight: 280, overflow: 'hidden' }}>
-          <DocumentContext applicationId={applicationId} refreshTrigger={docRefreshTrigger} />
+          <DocumentContext applicationId={applicationId} refreshTrigger={docRefreshTrigger} active={active} />
           <StatusTracker
             applicationId={applicationId}
             applicationData={borrowerProfile}
+            applicationStatus={applicationStatus}
+            statusConnection={statusConnection}
+            active={active}
             onOpenChat={handleOpenChat}
             onDocumentUploaded={() => setDocRefreshTrigger(p => p + 1)}
           />
@@ -511,6 +605,7 @@ export default function BorrowerPortal() {
               applicationStatus={applicationStatus}
               borrowerProfile={borrowerProfile}
               onDocumentUploaded={() => setDocRefreshTrigger(p => p + 1)}
+              active={active}
             />
           </div>
         </div>

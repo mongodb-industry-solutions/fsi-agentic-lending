@@ -3,7 +3,7 @@ import logging
 from langgraph.types import interrupt
 
 from agents.state import LendFlowState
-from agents.pipeline.tools import log_agent_activity, update_application_status
+from agents.pipeline.tools import get_application_summary, log_agent_activity, update_application_status
 from services.officer_service import get_officer_display
 
 logger = logging.getLogger(__name__)
@@ -41,6 +41,7 @@ def hitl_gate(state: LendFlowState, **kwargs) -> dict:
     state_updates = {
         "decision": action if action != "modify_and_continue" else None,
         "officer_notes": notes,
+        "officer_final_decision": action if action in ("approve", "decline") else None,
     }
 
     pending = state.get("pending_node")
@@ -51,38 +52,105 @@ def hitl_gate(state: LendFlowState, **kwargs) -> dict:
         state_updates["pending_node"] = None
 
     if action == "modify_and_continue":
-        state_updates["risk_score"] = None
-        state_updates["decision"] = None
-        # Always reset gather flags so supervisor re-gathers fresh data
-        state_updates["documents_verified"] = False
-        state_updates["credit_pulled"] = False
-        state_updates["gather_attempts"] = 0
-        # Preserve hitl_approved_nodes to avoid re-gating already-approved nodes
+        state_updates.update({
+            "gds_ratio": None,
+            "tds_ratio": None,
+            "risk_score": None,
+            "risk_tier": None,
+            "policy_citations": [],
+            "structured_analysis": None,
+            "decision": None,
+            "decision_reasoning": "",
+            "stress_gds": None,
+            "stress_tds": None,
+            "stress_rate": None,
+            "officer_final_decision": None,
+            # Always reset gather flags so supervisor re-gathers fresh data.
+            "documents_verified": False,
+            "credit_pulled": False,
+            "gather_attempts": 0,
+        })
+        # Preserve hitl_approved_nodes to avoid re-gating already-approved nodes.
 
     if overrides.get("risk_tier"):
         if overrides["risk_tier"] in ("A", "B+", "B", "C", "D"):
             state_updates["risk_tier"] = overrides["risk_tier"]
         else:
             log_agent_activity(app_id, "hitl_gate", "invalid_override", f"Invalid risk_tier override: {overrides['risk_tier']}")
-    _adjustments = []
-    if overrides.get("loan_amount") is not None and isinstance(overrides["loan_amount"], (int, float)) and overrides["loan_amount"] > 0:
-        _adjustments.append(f"loan to ${overrides['loan_amount']:,.0f}")
+
+    if action == "modify_and_continue":
+        _persist = {}
+        loan_override = overrides.get("loan_amount")
+        rate_override = overrides.get("rate")
+
+        if loan_override is not None:
+            valid_amount = (
+                isinstance(loan_override, (int, float))
+                and not isinstance(loan_override, bool)
+                and loan_override > 0
+            )
+            purchase_price = None
+            if valid_amount:
+                purchase_price = get_application_summary(app_id).get("purchase_price")
+            if (valid_amount and isinstance(purchase_price, (int, float))
+                    and not isinstance(purchase_price, bool)
+                    and loan_override <= purchase_price):
+                _persist["loan_amount"] = loan_override
+                _persist["down_payment"] = purchase_price - loan_override
+            else:
+                log_agent_activity(
+                    app_id, "hitl_gate", "invalid_override",
+                    f"Invalid loan_amount override: {loan_override}; purchase_price={purchase_price}",
+                )
+                raise ValueError("loan_amount must be greater than zero and no more than purchase_price")
+
+        if (isinstance(rate_override, (int, float))
+                and not isinstance(rate_override, bool) and rate_override > 0):
+            # The API accepts percent; graph state and application storage use decimal.
+            _persist["interest_rate"] = rate_override / 100
+        elif rate_override is not None:
+            log_agent_activity(app_id, "hitl_gate", "invalid_override", f"Invalid rate override: {rate_override}")
+
+        _adjustments = []
         from db.mdb import coll
         from db.storage_mapping import storage_key
-        coll("applications").update_one(
+        update = {"$unset": {
+            "assessment": "",
+            "recommendedAction": "",
+            "recommendationReason": "",
+            "recommendationConfidence": "",
+            "recommendedConditions": "",
+        }}
+        if _persist:
+            update["$set"] = {
+                storage_key("applications", field): value
+                for field, value in _persist.items()
+            }
+        result = coll("applications").update_one(
             {storage_key("applications", "application_id"): app_id},
-            {"$set": {storage_key("applications", "loan_amount"): overrides["loan_amount"]}},
+            update,
         )
-    # The rate has no column on `applications` — it is quoted per-decision, so
-    # it is recorded in the reasoning and activity trail for audit instead.
-    if overrides.get("rate") is not None and isinstance(overrides["rate"], (int, float)) and overrides["rate"] > 0:
-        _adjustments.append(f"rate to {overrides['rate']:.3f}%")
-        log_agent_activity(app_id, "hitl_gate", "rate_override",
-                           f"Officer set the quoted rate to {overrides['rate']:.3f}%.")
-    if _adjustments:
-        state_updates["decision_reasoning"] = (
-            f"Re-underwriting: officer adjusted {' and '.join(_adjustments)}"
-        )
+        if result.matched_count != 1:
+            log_agent_activity(
+                app_id, "hitl_gate", "persistence_error",
+                "Application not found; officer overrides were not applied.",
+            )
+            raise ValueError(f"Cannot re-underwrite {app_id}: application update matched no record")
+
+        if "loan_amount" in _persist:
+            _adjustments.append(f"loan to ${loan_override:,.0f}")
+        if "interest_rate" in _persist:
+            state_updates["interest_rate"] = _persist["interest_rate"]
+            _adjustments.append(f"rate to {rate_override:.3f}%")
+            log_agent_activity(
+                app_id, "hitl_gate", "rate_override",
+                f"Officer set the quoted rate to {rate_override:.3f}%.",
+            )
+
+        if _adjustments:
+            state_updates["decision_reasoning"] = (
+                f"Re-underwriting: officer adjusted {' and '.join(_adjustments)}"
+            )
 
     officer_id = decision.get("officer_id", "unknown")
     officer_display = get_officer_display(officer_id)

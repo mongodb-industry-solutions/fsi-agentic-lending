@@ -408,6 +408,17 @@ def test_bian_status_projection_stays_within_spec_enum():
     )
 
 
+def test_effective_interest_rate_round_trips_outside_assessment():
+    from db.storage_mapping import from_storage, storage_key, to_storage
+
+    runtime = {"application_id": "APP-RATE", "interest_rate": 0.0575}
+    stored = to_storage("applications", runtime)
+    assert stored["interestRate"] == 0.0575
+    assert "assessment" not in stored
+    assert storage_key("applications", "interest_rate") == "interestRate"
+    assert from_storage("applications", stored) == runtime
+
+
 def test_api_models_literal_enums_match_spec():
     """Every Literal field in api_models must be a known spec enum, byte-for-byte.
 

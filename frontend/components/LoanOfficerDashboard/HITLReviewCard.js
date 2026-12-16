@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import { spacing } from '@leafygreen-ui/tokens';
 import { apiGet } from '../../lib/api';
 import { formatCurrency, getAppDisplayName, GDS_LIMIT, TDS_LIMIT } from './utils';
@@ -15,6 +15,14 @@ const RECOMMENDATION_META = {
   decline: { label: 'Decline', color: 'var(--danger)', bg: 'var(--danger-dim)' },
   manual_review: { label: 'Manual review', color: 'var(--hitl-amber)', bg: 'var(--hitl-amber-dim)' },
 };
+
+function parseLoanAmount(value) {
+  // Accept digits, commas, an optional leading $, and a decimal fraction. Do
+  // not strip minus signs or malformed fragments into a different valid loan.
+  const normalized = value.trim().replace(/,/g, '').replace(/^\$/, '');
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(normalized)) return NaN;
+  return Number(normalized);
+}
 
 function AIRecommendationHero({ app, fallbackReason }) {
   const action = app.recommended_action;
@@ -67,11 +75,22 @@ export function HITLReviewCard({ applicationId, appDetail, queueData, onApprove,
   const [showDetail, setShowDetail] = useState(false);
   const [fetchingContext, setFetchingContext] = useState(false);
   const [hitlContext, setHitlContext] = useState(null);
-  const [modFields, setModFields] = useState({ rate: 4.89, conditions: '', requestDocs: false, loanAmount: '' });
+  const [modFields, setModFields] = useState({ rate: 4.89, conditions: '', loanAmount: '' });
   const [submitting, setSubmitting] = useState(false);
+  const contextGenerationRef = useRef(0);
 
   const app = hitlContext?.application || appDetail || {};
   const activityTrail = hitlContext?.activity_trail || [];
+
+  useEffect(() => {
+    const effectiveRate = Number(app.interest_rate);
+    setModFields((prev) => ({
+      ...prev,
+      rate: Number.isFinite(effectiveRate) && effectiveRate > 0
+        ? +(effectiveRate * 100).toFixed(3)
+        : 4.89,
+    }));
+  }, [applicationId, app.interest_rate]);
   const appName = getAppDisplayName(app, queueData);
   const loanAmount = app.loan_amount ? formatCurrency(app.loan_amount) : (queueData?.amount || 'N/A');
   const product = app.product || queueData?.product || 'N/A';
@@ -86,39 +105,59 @@ export function HITLReviewCard({ applicationId, appDetail, queueData, onApprove,
   );
 
   const fetchContext = useCallback(async () => {
+    const generation = ++contextGenerationRef.current;
     setFetchingContext(true);
     const ctx = await apiGet(`/hitl/${applicationId}/context`);
+    if (generation !== contextGenerationRef.current) return;
     setFetchingContext(false);
     if (ctx) {
       setHitlContext(ctx);
-    } else {
-      if (addToast) addToast({ type: 'warning', title: 'Context Unavailable', message: 'Could not retrieve HITL context from backend.' });
+    } else if (addToast) {
+      addToast({ type: 'warning', title: 'Context Unavailable', message: 'Could not retrieve HITL context from backend.' });
     }
   }, [applicationId, addToast]);
 
   useEffect(() => {
+    // Invalidate late responses and clear every application-specific field
+    // before another review application can be displayed or submitted.
+    contextGenerationRef.current += 1;
+    setHitlContext(null);
+    setFetchingContext(false);
+    setShowModify(false);
+    setModFields({ rate: 4.89, conditions: '', loanAmount: '' });
     if (applicationId) fetchContext();
+    return () => { contextGenerationRef.current += 1; };
   }, [applicationId, fetchContext]);
 
   const handleModifySubmit = async () => {
     if (submitting) return;
     setSubmitting(true);
-    const loanAmountNum = modFields.loanAmount ? parseFloat(modFields.loanAmount.replace(/[^0-9.]/g, '')) : null;
+    const loanAmountNum = modFields.loanAmount ? parseLoanAmount(modFields.loanAmount) : null;
+    const price = Number(app.purchase_price ?? appDetail?.purchase_price ?? queueData?.purchase_price);
+    if (modFields.loanAmount.trim() && (
+      !Number.isFinite(loanAmountNum) || loanAmountNum <= 0 || !Number.isFinite(price) || loanAmountNum > price
+    )) {
+      addToast?.({ type: 'error', title: 'Invalid Loan Amount', message: 'Loan amount must be greater than zero and no more than the purchase price.' });
+      setSubmitting(false);
+      return;
+    }
     const details = {
       mode: 'modified',
       rate: `${modFields.rate.toFixed(3)}%`,
       conditions: modFields.conditions,
-      requestDocs: modFields.requestDocs,
       ...(loanAmountNum ? { loanAmount: loanAmountNum } : {}),
     };
     if (addToast) {
       const parts = [`Rate: ${details.rate}`];
       if (loanAmountNum) parts.push(`Amount: $${loanAmountNum.toLocaleString()}`);
       if (modFields.conditions) parts.push(`Condition: ${modFields.conditions}`);
-      if (modFields.requestDocs) parts.push('Additional docs requested');
-      addToast({ type: 'info', title: 'Submitting Modifications', message: parts.join(' · ') });
+      addToast({ type: 'info', title: 'Re-underwriting with Modified Terms', message: parts.join(' · ') });
     }
-    try { await onApprove(details); } finally { setSubmitting(false); }
+    try {
+      // The parent moves to the pipeline view during re-underwriting and mounts
+      // a fresh review card if another interrupt is returned.
+      return await onApprove(details);
+    } finally { setSubmitting(false); }
   };
 
   const handleApproveRecommended = async () => {
@@ -126,20 +165,33 @@ export function HITLReviewCard({ applicationId, appDetail, queueData, onApprove,
     setSubmitting(true);
     const recConditions = (app.recommended_conditions || []).join('; ');
     try {
-      await onApprove({
+      const result = await onApprove({
         mode: 'recommended',
         rate: recommendation?.detail?.match(/[\d.]+%/)?.[0] || 'as recommended',
         ...(recConditions ? { conditions: recConditions } : {}),
       });
+      if (result?.hitl_pending || result?.status === 'review') await fetchContext();
+      return result;
     } finally { setSubmitting(false); }
   };
 
+  const purchasePrice = Number(app.purchase_price ?? appDetail?.purchase_price ?? queueData?.purchase_price);
+  const parsedLoanAmount = modFields.loanAmount
+    ? parseLoanAmount(modFields.loanAmount)
+    : Number(app.loan_amount);
+  const hasValidTerms = Number.isFinite(purchasePrice) && purchasePrice > 0
+    && Number.isFinite(parsedLoanAmount) && parsedLoanAmount > 0 && parsedLoanAmount <= purchasePrice;
+  const derivedDownPayment = hasValidTerms ? purchasePrice - parsedLoanAmount : null;
+  const derivedLtv = hasValidTerms ? (parsedLoanAmount / purchasePrice) * 100 : null;
+  const currentRatePercent = Number(app.interest_rate) > 0 ? Number(app.interest_rate) * 100 : 4.89;
+
   const modSummary = showModify ? (() => {
     const parts = [];
-    if (modFields.rate !== 4.89) parts.push(`Rate adjusted to ${modFields.rate.toFixed(3)}%`);
+    if (Math.abs(modFields.rate - currentRatePercent) > 0.0001) parts.push(`Rate adjusted to ${modFields.rate.toFixed(3)}%`);
     if (modFields.loanAmount) parts.push(`Amount: $${modFields.loanAmount}`);
+    if (derivedDownPayment != null) parts.push(`Down payment: ${formatCurrency(derivedDownPayment)}`);
+    if (derivedLtv != null) parts.push(`LTV: ${derivedLtv.toFixed(2)}%`);
     if (modFields.conditions) parts.push(`Condition: ${modFields.conditions}`);
-    if (modFields.requestDocs) parts.push('Additional docs: requested');
     return parts;
   })() : [];
 
@@ -235,15 +287,15 @@ export function HITLReviewCard({ applicationId, appDetail, queueData, onApprove,
 
         {/* Part 2b: Trigger Analysis — specific thresholds */}
         {(() => {
-          const purchasePrice = appDetail?.purchase_price || queueData?.purchase_price;
-          const rawGds = liveAgentOutput.gds_ratio ?? appDetail?.gds_ratio;
-          const rawTds = liveAgentOutput.tds_ratio ?? appDetail?.tds_ratio;
-          const stressGdsVal = liveAgentOutput.stress_gds ?? appDetail?.stress_gds;
-          const stressTdsVal = liveAgentOutput.stress_tds ?? appDetail?.stress_tds;
+          const purchasePrice = app.purchase_price ?? appDetail?.purchase_price ?? queueData?.purchase_price;
+          const rawGds = liveAgentOutput.gds_ratio ?? app.gds_ratio ?? appDetail?.gds_ratio;
+          const rawTds = liveAgentOutput.tds_ratio ?? app.tds_ratio ?? appDetail?.tds_ratio;
+          const stressGdsVal = liveAgentOutput.stress_gds ?? app.stress_gds ?? appDetail?.stress_gds;
+          const stressTdsVal = liveAgentOutput.stress_tds ?? app.stress_tds ?? appDetail?.stress_tds;
           // Backend escalates on effective ratio = max(raw, stress) vs 36% / 41%
           const effGds = [rawGds, stressGdsVal].filter((v) => v != null).length ? Math.max(...[rawGds, stressGdsVal].filter((v) => v != null)) : null;
           const effTds = [rawTds, stressTdsVal].filter((v) => v != null).length ? Math.max(...[rawTds, stressTdsVal].filter((v) => v != null)) : null;
-          const riskTierVal = liveAgentOutput.risk_tier ?? appDetail?.risk_tier;
+          const riskTierVal = liveAgentOutput.risk_tier ?? app.risk_tier ?? appDetail?.risk_tier;
           const triggers = [
             { label: 'Purchase price', value: purchasePrice ? `$${Number(purchasePrice).toLocaleString()}` : null, threshold: '$500,000', triggered: purchasePrice > 500000 },
             { label: 'Effective GDS', value: effGds != null ? `${(effGds * 100).toFixed(1)}%` : null, threshold: '36%', triggered: effGds != null && effGds > 0.36 },
@@ -542,16 +594,22 @@ export function HITLReviewCard({ applicationId, appDetail, queueData, onApprove,
               }}
             />
           </div>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10, color: 'var(--text-secondary)', cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={modFields.requestDocs}
-              onChange={(e) => setModFields((p) => ({ ...p, requestDocs: e.target.checked }))}
-              style={{ accentColor: 'var(--mongo)' }}
-            />
-            Request additional documentation from borrower
-          </label>
-
+          {hasValidTerms && (
+            <div style={{
+              display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: spacing[2],
+              marginBottom: spacing[2], padding: 10, borderRadius: 6,
+              background: 'var(--bg-base)', border: '1px solid var(--border-dim)',
+            }}>
+              <div>
+                <div style={{ fontSize: 8, color: 'var(--text-dim)', textTransform: 'uppercase' }}>Derived down payment</div>
+                <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--text-primary)' }}>{formatCurrency(derivedDownPayment)}</div>
+              </div>
+              <div>
+                <div style={{ fontSize: 8, color: 'var(--text-dim)', textTransform: 'uppercase' }}>New LTV</div>
+                <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--text-primary)' }}>{derivedLtv.toFixed(2)}%</div>
+              </div>
+            </div>
+          )}
           {modSummary.length > 0 && (
             <div style={{
               marginTop: spacing[2], padding: '6px 8px',
@@ -575,7 +633,7 @@ export function HITLReviewCard({ applicationId, appDetail, queueData, onApprove,
             fontWeight: 700, fontSize: 13, cursor: submitting ? 'default' : 'pointer',
             opacity: submitting ? 0.6 : 1,
           }}>
-            {submitting ? 'Submitting...' : 'Submit Modified Terms'}
+            {submitting ? 'Re-underwriting...' : 'Re-underwrite with Modified Terms'}
           </button>
         ) : (
           <button type="button" onClick={handleApproveRecommended} disabled={submitting} style={{
@@ -594,7 +652,7 @@ export function HITLReviewCard({ applicationId, appDetail, queueData, onApprove,
           color: showModify ? 'var(--agent-cyan)' : 'var(--text-primary)',
           fontFamily: 'var(--font-display)', fontWeight: 600, fontSize: 13, cursor: 'pointer',
         }}>
-          {showModify ? 'Back' : 'Modify & Approve'}
+          {showModify ? 'Back' : 'Modify & Re-underwrite'}
         </button>
         {showModify ? (
           // Compact icon-only refresh in modify mode to keep action row uncluttered.
