@@ -5,11 +5,11 @@ import logging
 import os
 import re
 import time
-from fastapi import APIRouter, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Header, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from models.schemas import ApplicationCreateRequest
-from services import application_service
+from services import application_service, demo_session_service
 from db.mdb import get_db
 from db.mdb import coll
 from db.storage_mapping import from_storage, storage_filter, storage_key
@@ -68,6 +68,19 @@ class DemoResetRequest(BaseModel):
     )
 
 
+def _set_reset_cookie(request: Request, response: Response, credential: str) -> None:
+    forwarded_proto = request.headers.get("x-forwarded-proto", request.url.scheme)
+    response.set_cookie(
+        key=demo_session_service.RESET_COOKIE_NAME,
+        value=credential,
+        max_age=int(demo_session_service.RESET_TOKEN_TTL.total_seconds()),
+        path="/",
+        secure=forwarded_proto == "https",
+        httponly=True,
+        samesite="strict",
+    )
+
+
 def _validate_app_id(app_id: str):
     if not APP_ID_PATTERN.match(app_id):
         raise HTTPException(status_code=400, detail=f"Invalid application ID format: {app_id}")
@@ -122,10 +135,21 @@ def _borrower_safe_activity_detail(agent: str, action: str, detail: str) -> str:
     return "Assessment step completed."
 
 
+@router.post("/demo/session")
+async def create_demo_session(request: Request, response: Response):
+    """Mint a server-owned demo identity and its HttpOnly reset credential."""
+    demo_session_id, credential = demo_session_service.create_demo_session()
+    _set_reset_cookie(request, response, credential)
+    return {"demo_session_id": demo_session_id}
+
+
 @router.post("/applications")
-async def create_application(req: ApplicationCreateRequest):
+async def create_application(req: ApplicationCreateRequest, request: Request, response: Response):
     """Create a new loan application, or reset an existing session-isolated demo app."""
     if req.profile_id and req.demo_session_id:
+        credential = request.cookies.get(demo_session_service.RESET_COOKIE_NAME)
+        if not demo_session_service.validate_reset_credential(req.demo_session_id, credential):
+            raise HTTPException(status_code=403, detail="Invalid or expired demo session credential")
         result = application_service.upsert_demo_application(
             profile_id=req.profile_id,
             demo_session_id=req.demo_session_id,
@@ -147,6 +171,8 @@ async def create_application(req: ApplicationCreateRequest):
                     "MongoDB."
                 ),
             )
+        credential = demo_session_service.issue_reset_credential(req.demo_session_id)
+        _set_reset_cookie(request, response, credential)
         return result
 
     app = application_service.create_application(req.model_dump())
@@ -156,16 +182,23 @@ async def create_application(req: ApplicationCreateRequest):
 @router.post("/demo/reset")
 async def reset_demo(
     req: DemoResetRequest,
+    request: Request,
+    response: Response,
     x_demo_reset: str = Header(default=None),
 ):
     """Delete only the requesting session's non-seed applications and related data.
 
-    Requires both a validated session id and X-Demo-Reset: confirm. There is
-    deliberately no session-less/global reset path.
+    Requires a server-issued HttpOnly credential matching the requested session,
+    plus X-Demo-Reset: confirm. A client-supplied session id alone is not enough.
     """
     if x_demo_reset != "confirm":
         raise HTTPException(status_code=400, detail="Missing required header: X-Demo-Reset: confirm")
+    credential = request.cookies.get(demo_session_service.RESET_COOKIE_NAME)
+    if not demo_session_service.validate_reset_credential(req.demo_session_id, credential):
+        raise HTTPException(status_code=403, detail="Invalid or expired demo reset credential")
     result = application_service.reset_all_demo_data(req.demo_session_id)
+    demo_session_service.revoke_reset_credential(req.demo_session_id, credential)
+    response.delete_cookie(demo_session_service.RESET_COOKIE_NAME, path="/")
     return result
 
 

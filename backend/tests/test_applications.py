@@ -34,6 +34,23 @@ def test_create_application_rejects_unresettable_demo_session_id(client):
     assert response.status_code == 422
 
 
+def test_demo_session_is_server_minted_with_http_only_credential(client, mock_db):
+    response = client.post("/api/demo/session")
+    assert response.status_code == 200
+    session_id = response.json()["demo_session_id"]
+    assert len(session_id) == 32
+    assert "lendflow_demo_reset" in response.cookies
+    assert "HttpOnly" in response.headers["set-cookie"]
+    stored = mock_db["demo_sessions"].insert_one.call_args.args[0]
+    assert stored["demoSessionId"] == session_id
+    assert stored["tokenHash"]
+
+
+def test_demo_submit_requires_server_session_credential(client):
+    response = client.post("/api/applications", json=DEMO_SUBMIT_BODY)
+    assert response.status_code == 403
+
+
 def test_get_application_invalid_id(client):
     response = client.get("/api/applications/invalid-id")
     assert response.status_code == 400
@@ -159,6 +176,7 @@ def test_demo_submit_fails_loudly_when_zero_documents_attached(client, monkeypat
         lambda **kwargs: {"application_id": "APP-ABCD1234", "status": "submitted",
                           "reset": False, "documents_attached": 0},
     )
+    client.cookies.set("lendflow_demo_reset", "valid-demo-credential")
     resp = client.post("/api/applications", json=DEMO_SUBMIT_BODY)
     assert resp.status_code == 500
     assert "0 documents" in resp.json()["detail"]
@@ -172,10 +190,13 @@ def test_demo_submit_succeeds_with_document_count(client, monkeypatch):
         lambda **kwargs: {"application_id": "APP-ABCD1234", "status": "submitted",
                           "reset": False, "documents_attached": 14, "credit_reports_attached": 2},
     )
+    client.cookies.set("lendflow_demo_reset", "valid-demo-credential")
     resp = client.post("/api/applications", json=DEMO_SUBMIT_BODY)
     assert resp.status_code == 200
     assert resp.json()["application_id"] == "APP-ABCD1234"
     assert resp.json()["documents_attached"] == 14
+    assert "lendflow_demo_reset" in resp.cookies
+    assert "HttpOnly" in resp.headers["set-cookie"]
 
 
 def test_upsert_demo_application_reports_clone_counts(monkeypatch):

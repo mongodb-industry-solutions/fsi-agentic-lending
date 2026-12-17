@@ -486,6 +486,7 @@ uv run pytest    # 132 tests (underwriting math, BIAN storage mapping, intervent
 | `COLL_HITL_AUDIT` | `lendingHitlAudit` | hitl_audit |
 | `COLL_PIPELINE_LOCKS` | `lendingPipelineLocks` | pipeline_locks |
 | `COLL_RENEWALS` | `lendingRenewals` | renewals |
+| `COLL_DEMO_SESSIONS` | `lendingDemoSessions` | demo_sessions |
 | `COLL_BORROWERS` | `customers` | borrowers (retired — folded into customers) |
 | `COLL_CUSTOMERS` | `customers` | customers (shared directory) |
 

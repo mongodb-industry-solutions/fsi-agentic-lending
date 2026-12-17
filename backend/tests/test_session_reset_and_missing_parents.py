@@ -22,6 +22,10 @@ def test_demo_reset_requires_session_and_confirmation(client, monkeypatch):
 
     reset = MagicMock(return_value={"deleted_applications": 0})
     monkeypatch.setattr(applications_route.application_service, "reset_all_demo_data", reset)
+    validate = MagicMock(side_effect=lambda _session_id, token: token == "server-issued-token")
+    revoke = MagicMock()
+    monkeypatch.setattr(applications_route.demo_session_service, "validate_reset_credential", validate)
+    monkeypatch.setattr(applications_route.demo_session_service, "revoke_reset_credential", revoke)
 
     missing_session = client.post("/api/demo/reset", json={}, headers={"X-Demo-Reset": "confirm"})
     assert missing_session.status_code == 422
@@ -39,12 +43,23 @@ def test_demo_reset_requires_session_and_confirmation(client, monkeypatch):
     assert missing_confirmation.status_code == 400
     reset.assert_not_called()
 
+    unauthorized = client.post(
+        "/api/demo/reset",
+        json={"demo_session_id": "session-alpha-0001"},
+        headers={"X-Demo-Reset": "confirm"},
+    )
+    assert unauthorized.status_code == 403
+    reset.assert_not_called()
+
+    client.cookies.set("lendflow_demo_reset", "server-issued-token")
     response = client.post(
         "/api/demo/reset",
         json={"demo_session_id": "session-alpha-0001"},
         headers={"X-Demo-Reset": "confirm"},
     )
     assert response.status_code == 200
+    validate.assert_called_with("session-alpha-0001", "server-issued-token")
+    revoke.assert_called_once_with("session-alpha-0001", "server-issued-token")
     reset.assert_called_once_with("session-alpha-0001")
 
 

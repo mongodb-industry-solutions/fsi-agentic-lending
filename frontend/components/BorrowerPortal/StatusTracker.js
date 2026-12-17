@@ -296,7 +296,7 @@ export default function StatusTracker({
 
   const applyStatus = useCallback((status) => {
     if (!status) return;
-    if (status === 'declined') setIsDeclined(true);
+    setIsDeclined(status === 'declined');
     const targetIdx = STATUS_TO_STAGE[status];
     if (targetIdx !== undefined && targetIdx >= 0 && targetIdx > stageIdxRef.current) {
       const now = new Date();
@@ -324,6 +324,15 @@ export default function StatusTracker({
   }, [applicationId]);
 
   useEffect(() => {
+    const targetIdx = STATUS_TO_STAGE[applicationStatus];
+    if (targetIdx !== undefined && targetIdx >= 0 && targetIdx < stageIdxRef.current) {
+      // A modified application can move from Decision back to processing. Do
+      // not leave the borrower looking at the previous approval milestone.
+      stageIdxRef.current = targetIdx;
+      setActiveStage(targetIdx);
+      setTimestamps([]);
+      setIsDeclined(false);
+    }
     applyStatus(applicationStatus);
   }, [applicationId, applicationStatus, applyStatus]);
 

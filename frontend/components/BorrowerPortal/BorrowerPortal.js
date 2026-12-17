@@ -14,14 +14,11 @@ import NotificationToast, {
 import ContextualBanner from '../educational/ContextualBanner';
 import { apiPost, apiGetOrThrow, apiSSE } from '../../lib/api';
 
-function getDemoSessionId() {
-  if (typeof window === 'undefined') return '';
-  let sid = sessionStorage.getItem('lendflow_demo_session');
-  if (!sid) {
-    sid = crypto.randomUUID();
-    sessionStorage.setItem('lendflow_demo_session', sid);
-  }
-  return sid;
+async function createDemoSession() {
+  const session = await apiPost('/demo/session', {});
+  if (!session?.demo_session_id) return '';
+  sessionStorage.setItem('lendflow_demo_session', session.demo_session_id);
+  return session.demo_session_id;
 }
 
 const SUBMIT_STEPS = [
@@ -217,7 +214,15 @@ export default function BorrowerPortal({ active = true }) {
 
   // Restore session state after hydration (avoids SSR/client mismatch)
   useEffect(() => {
-    setDemoSessionId(getDemoSessionId());
+    let cancelled = false;
+    const savedSessionId = sessionStorage.getItem('lendflow_demo_session');
+    if (savedSessionId) {
+      setDemoSessionId(savedSessionId);
+    } else {
+      createDemoSession().then((sessionId) => {
+        if (!cancelled && sessionId) setDemoSessionId(sessionId);
+      });
+    }
     const savedPhase = sessionStorage.getItem('lendflow_phase');
     const savedAppId = sessionStorage.getItem('lendflow_app_id');
     const savedBorrower = sessionStorage.getItem('lendflow_borrower');
@@ -232,6 +237,7 @@ export default function BorrowerPortal({ active = true }) {
     if (savedApps) {
       try { setSubmittedApps(JSON.parse(savedApps)); } catch { /* ignore */ }
     }
+    return () => { cancelled = true; };
   }, []);
 
   // Trigger immediate DocumentContext refresh after InterventionCard uploads
@@ -399,6 +405,15 @@ export default function BorrowerPortal({ active = true }) {
 
   const handleSubmit = useCallback(
     async (formData) => {
+      if (borrowerProfile?.id && !demoSessionId) {
+        addToast({
+          type: 'error',
+          title: 'Session Not Ready',
+          message: 'A secure demo session is still being created. Please try again.',
+        });
+        setPhase('apply');
+        return;
+      }
       setPhase('submitting');
       setSubmitStep(0);
 

@@ -98,4 +98,12 @@ COLLECTIONS = {
             {"keys": [("COORD", "2dsphere")]},
         ],
     },
+    "demo_sessions": {
+        "description": "Hashed, expiring credentials for session-scoped destructive demo operations",
+        "indexes": [
+            {"keys": [("token_hash", 1)], "unique": True},
+            {"keys": [("demo_session_id", 1)]},
+            {"keys": [("expires_at", 1)], "expireAfterSeconds": 0},
+        ],
+    },
 }
