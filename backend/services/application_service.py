@@ -5,8 +5,10 @@ BIAN `loans` / `creditReports` shape at the storage boundary (`db.storage_mappin
 Query filters, projections and sort keys go through `_k()` / `_cr_k()`, which the
 document mappers cannot reach.
 """
+import hashlib
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from bson import ObjectId
 from db.mdb import coll, get_db as _get_db
@@ -188,19 +190,20 @@ def get_application(application_id: str) -> dict | None:
         return None
     logger.info(f"Fetched application {application_id}")
 
-    app = serialize_doc(from_storage("applications", stored))
+    app = serialize_doc(read_loan(stored))
 
     # Attach documents
     docs = coll("documents").find(storage_filter("documents", {"application_id": application_id}))
     app["documents"] = [serialize_doc(d) for d in docs]
 
-    # Attach credit reports — borrower ids are customerId strings.
+    # Attach one deterministic report per borrower, preferring clones owned by
+    # this application over shared seed/legacy records.
     if app.get("borrower_ids"):
-        reports = coll("credit_reports").find(
-            {_cr_k("borrower_id"): {"$in": app["borrower_ids"]}}
-        )
         app["credit_reports"] = [
-            serialize_doc(from_storage("credit_reports", r)) for r in reports
+            serialize_doc(report)
+            for report in get_credit_reports_for_application(
+                application_id, app["borrower_ids"]
+            )
         ]
 
     # The retired `borrowers` collection no longer exists in leafy_bank_bian;
@@ -255,8 +258,8 @@ def _attach_borrower_employment(app: dict, borrowers_by_id: dict) -> None:
             income["co_applicant_gross"] = co_income
 
 
-def list_applications(skip: int = 0, limit: int = 50) -> list[dict]:
-    """List all applications (summary view). Excludes seed template apps."""
+def list_applications(skip: int = 0, limit: int | None = 50) -> list[dict]:
+    """List applications, optionally uncapped for queue reconciliation."""
     projection = {
         _k(f): 1
         for f in (
@@ -267,10 +270,12 @@ def list_applications(skip: int = 0, limit: int = 50) -> list[dict]:
     # statusSource, not status: the operational 12-state value is what the
     # officer list renders.
     projection["statusSource"] = 1
-    apps = coll("applications").find(
+    cursor = coll("applications").find(
         {_k("seed_complete"): {"$ne": True}}, projection
-    ).sort(_k("created_at"), -1).skip(skip).limit(limit)
-    result = [serialize_doc(read_loan(a)) for a in apps]
+    ).sort(_k("created_at"), -1).skip(skip)
+    if limit is not None:
+        cursor = cursor.limit(limit)
+    result = [serialize_doc(read_loan(a)) for a in cursor]
     logger.info(f"Listed {len(result)} applications")
     return result
 
@@ -364,9 +369,18 @@ def clone_demo_credit_reports(source_app_id: str, target_app_id: str) -> int:
     if not source_bids or not target_bids:
         return 0
 
+    # Only the fixed seed's own/unscoped reports are valid clone sources.
+    # Including earlier sessions' clones would duplicate reports on every new
+    # application for the same deterministic customer.
     source_reports = [
         from_storage("credit_reports", r)
-        for r in coll("credit_reports").find({_cr_k("borrower_id"): {"$in": source_bids}})
+        for r in coll("credit_reports").find({
+            _cr_k("borrower_id"): {"$in": source_bids},
+            "$or": [
+                {_cr_k("application_id"): {"$exists": False}},
+                {_cr_k("application_id"): source_app_id},
+            ],
+        }).sort("_id", 1)
     ]
     if not source_reports:
         logger.warning(f"No source credit reports found for {source_app_id}")
@@ -386,6 +400,10 @@ def clone_demo_credit_reports(source_app_id: str, target_app_id: str) -> int:
             continue
         clone = {k: v for k, v in report.items() if k != "_id"}
         clone["borrower_id"] = new_bid
+        # Credit reports are borrower-linked, but this provenance link lets a
+        # session reset remove only its own clones when two sessions share the
+        # same deterministic customer ids.
+        clone["application_id"] = target_app_id
         clone["cloned_at"] = now
         # creditReports.id is required and unique per report; the source has no
         # identifier, so derive one that stays stable for this clone.
@@ -429,36 +447,93 @@ def _cloned_reports_for(borrower_ids: list[str]) -> dict:
     }
 
 
-def _reset_application_state(app_id: str) -> None:
-    """Wipe all transient and cloned state for an application."""
+def get_credit_reports_for_application(application_id: str, borrower_ids: list[str]) -> list[dict]:
+    """Return one deterministic report per borrower, preferring this app's clones.
+
+    Customer IDs are shared across demo sessions. Application provenance keeps
+    reads isolated; unscoped legacy/seed reports remain a fallback for old apps.
+    """
+    if not borrower_ids:
+        return []
+
+    def read(query):
+        stored = list(coll("credit_reports").find(query).sort("_id", 1))
+        return [from_storage("credit_reports", report) for report in stored]
+
+    own = read({
+        _cr_k("application_id"): application_id,
+        _cr_k("borrower_id"): {"$in": borrower_ids},
+    })
+    legacy = read({
+        _cr_k("borrower_id"): {"$in": borrower_ids},
+        "$or": [
+            {_cr_k("application_id"): {"$exists": False}},
+            {_cr_k("application_id"): application_id},
+        ],
+    })
+
+    by_borrower = {}
+    for report in [*own, *legacy]:
+        by_borrower.setdefault(report.get("borrower_id"), report)
+    return [by_borrower[bid] for bid in borrower_ids if bid in by_borrower]
+
+
+def _reset_application_state(app_id: str, data: dict | None = None) -> None:
+    """Wipe transient state and restore the newly submitted effective terms."""
     db = _get_db()
     now = datetime.now(timezone.utc)
 
-    # Get borrower IDs for credit report cleanup
     stored = coll("applications").find_one(
         {_k("application_id"): app_id}, {_k("borrower_ids"): 1}
     )
     borrower_ids = from_storage("applications", stored).get("borrower_ids", []) if stored else []
 
+    status_fields = {
+        "status": to_bian_status("submitted"),
+        "statusSource": "submitted",
+        _k("updated_at"): now,
+        _k("status_history"): [
+            history_entry("submitted", now, "Application received (demo reset)")
+        ],
+        "maintenance.updatedAt": now,
+    }
+    if data:
+        status_fields.update(to_storage("applications", {
+            "loan_amount": data["loan_amount"],
+            "purchase_price": data["purchase_price"],
+            "down_payment": data["down_payment"],
+            "product": data.get("product", "5yr Fixed (25yr Amort)"),
+            "property": {
+                "address": data["property_address"],
+                "type": data.get("property_type", "Detached Home"),
+                "purchase_price": data["purchase_price"],
+                "annual_tax": data.get("annual_property_tax", 0),
+            },
+            "income_summary": {
+                "combined_gross": data["combined_income"],
+                "primary": data["primary_income"],
+                "co_applicant": data.get("co_applicant_income", 0),
+            },
+            "existing_monthly_debt": data.get("existing_monthly_debt", 0),
+        }))
+
     coll("applications").update_one(
         {_k("application_id"): app_id},
         {
-            "$set": {
-                "status": to_bian_status("submitted"),
-                "statusSource": "submitted",
-                _k("updated_at"): now,
-                _k("status_history"): [
-                    history_entry("submitted", now, "Application received (demo reset)")
-                ],
-                "maintenance.updatedAt": now,
+            "$set": status_fields,
+            "$unset": {
+                "assessment": "",
+                "interestRate": "",
+                "recommendedAction": "",
+                "recommendationReason": "",
+                "recommendationConfidence": "",
+                "recommendedConditions": "",
             },
-            # The whole assessment sub-record goes, rather than ten field paths.
-            "$unset": {"assessment": ""},
         },
     )
     coll("documents").delete_many(storage_filter("documents", {"application_id": app_id}))
     if borrower_ids:
-        coll("credit_reports").delete_many(_cloned_reports_for(borrower_ids))
+        _delete_session_credit_reports([app_id], borrower_ids)
     coll("conversations").delete_many(storage_filter("conversations", {"application_id": app_id}))
     coll("interventions").delete_many(storage_filter("interventions", {"application_id": app_id}))
     db["checkpoints"].delete_many({"thread_id": app_id})
@@ -492,7 +567,7 @@ def upsert_demo_application(profile_id: str, demo_session_id: str, data: dict) -
         existing = from_storage("applications", existing)
         app_id = existing["application_id"]
         profile = existing.get("profile_id")
-        _reset_application_state(app_id)
+        _reset_application_state(app_id, data)
         # Re-clone seed data after reset
         seed_app_id = SEED_APPLICATION_IDS.get(profile) or SEED_APPLICATION_IDS.get("marcus-delgado")
         docs_attached = 0
@@ -529,31 +604,69 @@ def upsert_demo_application(profile_id: str, demo_session_id: str, data: dict) -
     }
 
 
-def reset_all_demo_data() -> dict:
-    """Wipe all demo-created applications and related data. Preserves seeded data."""
-    db = _get_db()
-    # Restore renewals to pristine "due" state. They live in their own collection,
-    # independent of the origination apps, so the wipe below never touches them.
-    try:
-        from scripts.seed_renewals import seed_renewals
-        seed_renewals(reset=True)
-        coll("agent_activity").delete_many({"agent": "renewal_agent"})
-    except Exception as e:
-        logger.warning(f"Could not reset renewals: {e}")
+_DEMO_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
-    # Single predicate for "non-seed app" — used for both the find and the final
-    # delete so they can't drift out of sync.
-    seed_ids = list(SEED_APPLICATION_IDS.values())
-    non_seed_filter = storage_filter("applications", {
-        "seed_complete": {"$ne": True}, "application_id": {"$nin": seed_ids},
+
+def _delete_session_credit_reports(app_ids: list[str], borrower_ids: list[str]) -> int:
+    """Delete clones attributable to this session without touching shared ones.
+
+    New clones carry application_id. Older clones do not, so a legacy clone is
+    removable only when no other application (including a seed) references its
+    borrower. Ambiguous shared reports are retained rather than risking another
+    session's data.
+    """
+    if not borrower_ids:
+        return 0
+
+    deleted = 0
+    scoped_filter = _cloned_reports_for(borrower_ids)
+    scoped_filter[_cr_k("application_id")] = {"$in": app_ids}
+    deleted += coll("credit_reports").delete_many(scoped_filter).deleted_count
+
+    other_apps = coll("applications").find(
+        {_k("application_id"): {"$nin": app_ids}}, {_k("borrower_ids"): 1}
+    )
+    protected_borrower_ids = {
+        bid
+        for stored in other_apps
+        for bid in from_storage("applications", stored).get("borrower_ids", [])
+    }
+    legacy_borrower_ids = sorted(set(borrower_ids) - protected_borrower_ids)
+    if legacy_borrower_ids:
+        legacy_filter = _cloned_reports_for(legacy_borrower_ids)
+        legacy_filter[_cr_k("application_id")] = {"$exists": False}
+        deleted += coll("credit_reports").delete_many(legacy_filter).deleted_count
+    return deleted
+
+
+def reset_all_demo_data(demo_session_id: str) -> dict:
+    """Delete one session's non-seed applications and their related records.
+
+    A valid session is mandatory; there is intentionally no global deletion
+    mode. Seeds, customers, renewals, and renewal agent activity are preserved.
+    """
+    if not isinstance(demo_session_id, str) or not _DEMO_SESSION_ID_RE.fullmatch(demo_session_id):
+        raise ValueError("A valid demo_session_id is required for demo reset")
+
+    session_hash = hashlib.sha256(demo_session_id.encode("utf-8")).hexdigest()[:12]
+    session_prefix = demo_session_id[:8]
+    db = _get_db()
+    session_filter = storage_filter("applications", {
+        "demo_session_id": demo_session_id,
+        "seed_complete": {"$ne": True},
+        "application_id": {"$nin": list(SEED_APPLICATION_IDS.values())},
     })
     demo_apps = [
         from_storage("applications", a)
         for a in coll("applications").find(
-            non_seed_filter, {_k("application_id"): 1, _k("borrower_ids"): 1}
+            session_filter, {_k("application_id"): 1, _k("borrower_ids"): 1}
         )
     ]
     if not demo_apps:
+        logger.info(
+            "Reset demo session prefix=%s hash=%s application_ids=[]; no applications deleted",
+            session_prefix, session_hash,
+        )
         return {
             "deleted_applications": 0,
             "deleted_documents": 0,
@@ -564,7 +677,7 @@ def reset_all_demo_data() -> dict:
         }
 
     app_ids = [a["application_id"] for a in demo_apps]
-    borrower_ids = [bid for a in demo_apps for bid in a.get("borrower_ids", [])]
+    borrower_ids = list({bid for a in demo_apps for bid in a.get("borrower_ids", [])})
 
     docs_del = coll("documents").delete_many(storage_filter("documents", {"application_id": {"$in": app_ids}}))
     convs_del = coll("conversations").delete_many(storage_filter("conversations", {"application_id": {"$in": app_ids}}))
@@ -573,28 +686,33 @@ def reset_all_demo_data() -> dict:
     db["checkpoint_writes"].delete_many({"thread_id": {"$in": app_ids}})
     coll("pipeline_locks").delete_many({"_id": {"$in": app_ids}})
     try:
-        coll("agent_activity").delete_many(storage_filter("agent_activity", {"application_id": {"$in": app_ids}}))
+        coll("agent_activity").delete_many(storage_filter("agent_activity", {
+            "application_id": {"$in": app_ids}, "agent": {"$ne": "renewal_agent"},
+        }))
     except Exception as e:
         logger.warning(f"Could not delete agent_activity: {e}")
-    cr_del_count = 0
-    if borrower_ids:
-        cr_del = coll("credit_reports").delete_many(
-            _cloned_reports_for(borrower_ids)
-        )
-        cr_del_count = cr_del.deleted_count
-    # Customers are NOT deleted. They live in the shared party directory and may
-    # be referenced by other Leafy Bank services; a lending demo reset has no
-    # business removing a bank customer.
-    br_del_count = 0
-    result = coll("applications").delete_many(non_seed_filter)
-    logger.info(f"Reset demo: deleted {result.deleted_count} applications, {docs_del.deleted_count} documents, {convs_del.deleted_count} conversations, {intv_del.deleted_count} interventions")
+    cr_del_count = _delete_session_credit_reports(app_ids, borrower_ids)
+
+    # Customers are shared bank records and are never deleted by a lending demo
+    # reset. Restrict the final delete to the ids selected above as well, so an
+    # application created concurrently in this session is not removed unseen.
+    result = coll("applications").delete_many({
+        "$and": [session_filter, {_k("application_id"): {"$in": app_ids}}]
+    })
+    logger.info(
+        "Reset demo session prefix=%s hash=%s application_ids=%s; "
+        "deleted applications=%d documents=%d conversations=%d interventions=%d credit_reports=%d",
+        session_prefix, session_hash, app_ids, result.deleted_count,
+        docs_del.deleted_count, convs_del.deleted_count, intv_del.deleted_count,
+        cr_del_count,
+    )
     return {
         "deleted_applications": result.deleted_count,
         "deleted_documents": docs_del.deleted_count,
         "deleted_conversations": convs_del.deleted_count,
         "deleted_interventions": intv_del.deleted_count,
         "deleted_credit_reports": cr_del_count,
-        "deleted_borrowers": br_del_count,
+        "deleted_borrowers": 0,
     }
 
 

@@ -21,6 +21,7 @@ class LendFlowState(TypedDict):
     co_applicant_credit_score: Optional[int]
 
     # Underwriting
+    interest_rate: Optional[float]
     gds_ratio: Optional[float]
     tds_ratio: Optional[float]
     risk_score: Optional[float]
@@ -36,6 +37,7 @@ class LendFlowState(TypedDict):
 
     # HITL
     officer_notes: Optional[str]
+    officer_final_decision: Optional[str]
 
     # Autonomy
     autonomy_level: str  # "observe" | "suggest" | "bounded" | "auto"
@@ -67,6 +69,7 @@ _STATE_DEFAULTS: dict = {
     "credit_pulled": lambda: False,
     "primary_credit_score": lambda: None,
     "co_applicant_credit_score": lambda: None,
+    "interest_rate": lambda: None,
     "gds_ratio": lambda: None,
     "tds_ratio": lambda: None,
     "risk_score": lambda: None,
@@ -76,6 +79,7 @@ _STATE_DEFAULTS: dict = {
     "decision": lambda: None,
     "decision_reasoning": lambda: "",
     "officer_notes": lambda: None,
+    "officer_final_decision": lambda: None,
     "autonomy_level": lambda: "bounded",
     "last_error": lambda: None,
     "retry_count": lambda: 0,

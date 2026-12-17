@@ -134,7 +134,7 @@ function CompactDocCard({ doc, onView, justChanged }) {
   );
 }
 
-export default function DocumentContext({ applicationId, refreshTrigger = 0 }) {
+export default function DocumentContext({ applicationId, refreshTrigger = 0, active = true }) {
   const [documents, setDocuments] = useState([]);
   const [loading, setLoading] = useState(true);
   const [collapsed, setCollapsed] = useState(false);
@@ -146,7 +146,7 @@ export default function DocumentContext({ applicationId, refreshTrigger = 0 }) {
   const allParsedRef = useRef(false);
 
   const fetchDocs = useCallback(() => {
-    if (!applicationId) return;
+    if (!applicationId || !active) return;
     getApplicationDocuments(applicationId)
       .then((docs) => {
         if (docs && Array.isArray(docs)) {
@@ -173,18 +173,19 @@ export default function DocumentContext({ applicationId, refreshTrigger = 0 }) {
         }
       })
       .finally(() => setLoading(false));
-  }, [applicationId]);
+  }, [applicationId, active]);
 
   useEffect(() => {
     allParsedRef.current = false;
     prevStatusMap.current = {};
+    if (!active) return;
     setLoading(true);
     fetchDocs();
-  }, [fetchDocs]);
+  }, [fetchDocs, active]);
 
   // Immediate refresh when triggered by InterventionCard upload
   useEffect(() => {
-    if (refreshTrigger > 0) {
+    if (active && refreshTrigger > 0) {
       allParsedRef.current = false; // ensure polling continues for new doc
       fetchDocs();
       // Restart polling interval if it was previously cleared after all-parsed
@@ -194,10 +195,10 @@ export default function DocumentContext({ applicationId, refreshTrigger = 0 }) {
         }, 5000);
       }
     }
-  }, [refreshTrigger, fetchDocs]);
+  }, [refreshTrigger, fetchDocs, active]);
 
   useEffect(() => {
-    if (!applicationId) return;
+    if (!applicationId || !active) return;
 
     pollRef.current = setInterval(() => {
       if (!allParsedRef.current) fetchDocs();
@@ -207,7 +208,7 @@ export default function DocumentContext({ applicationId, refreshTrigger = 0 }) {
       if (pollRef.current) clearInterval(pollRef.current);
       if (flashTimeoutRef.current) clearTimeout(flashTimeoutRef.current);
     };
-  }, [applicationId, fetchDocs]);
+  }, [applicationId, active, fetchDocs]);
 
   return (
     <>

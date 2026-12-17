@@ -41,6 +41,7 @@ data **is present**, under the umbrella's `lending` prefix:
 | `officers` | `lendingOfficers` | present |
 | `pipeline_locks` | `lendingPipelineLocks` | present |
 | `renewals` | `lendingRenewals` | present |
+| `demo_sessions` | `lendingDemoSessions` | hashed, expiring reset credentials |
 | `customers` | `customers` | shared party directory (same name) |
 | `borrowers` | *(retired — folded into `customers`)* | — |
 
@@ -92,6 +93,8 @@ there), and confirm `DATABASE_NAME=leafy_bank_bian`:
   value: 'lendingPipelineLocks'
 - name: COLL_RENEWALS
   value: 'lendingRenewals'
+- name: COLL_DEMO_SESSIONS
+  value: 'lendingDemoSessions'
 ```
 
 Staging already carries these in `environment/staging-combined.yaml`. **Production

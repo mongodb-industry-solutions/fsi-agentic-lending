@@ -155,6 +155,40 @@ def underwriter_node(state: LendFlowState, **kwargs) -> dict:
 
     log_agent_activity(app_id, "underwriter", "policy_match", f"Found {len(policies)} relevant policies")
 
+    # --- Rate selection: officer-selected graph rate, then application, then env ---
+    annual_rate = None
+    rate_source = "environment default"
+    for candidate, source in (
+        (state.get("interest_rate"), "graph state"),
+        (app.get("interest_rate"), "application"),
+    ):
+        if candidate is None:
+            continue
+        try:
+            parsed_rate = float(candidate)
+            if not 0 < parsed_rate <= 1:
+                raise ValueError("rate must be a decimal between 0 and 1")
+            annual_rate = parsed_rate
+            rate_source = source
+            break
+        except (ValueError, TypeError):
+            log_agent_activity(
+                app_id, "underwriter", "config_warning",
+                f"Invalid interest_rate in {source}: {candidate!r} — trying next rate source",
+            )
+
+    if annual_rate is None:
+        _rate_str = os.getenv("CURRENT_5YR_FIXED_RATE", "0.0489")
+        try:
+            annual_rate = float(_rate_str)
+            if not 0 < annual_rate <= 1:
+                raise ValueError("rate must be a decimal between 0 and 1")
+        except (ValueError, TypeError):
+            log_agent_activity(app_id, "underwriter", "config_warning",
+                f"CURRENT_5YR_FIXED_RATE='{_rate_str}' invalid — using 0.0489")
+            annual_rate = 0.0489
+    log_agent_activity(app_id, "underwriter", "rate_lookup", f"Using rate: {annual_rate:.4f} (5yr Fixed, {rate_source})")
+
     # --- Zero-income early exit ---
     if combined_income <= 0:
         log_agent_activity(app_id, "underwriter", "error", "Combined gross income is zero or missing — cannot calculate ratios")
@@ -172,6 +206,7 @@ def underwriter_node(state: LendFlowState, **kwargs) -> dict:
             log_agent_activity(app_id, "underwriter", "intervention", "Created income_data_required intervention")
         update_application_status(app_id, "declined", "Declined: income data is zero or missing")
         return {
+            "interest_rate": annual_rate,
             "gds_ratio": None, "tds_ratio": None,
             "risk_score": 100.0, "risk_tier": "D",
             "policy_citations": [], "decision": "decline",
@@ -190,15 +225,6 @@ def underwriter_node(state: LendFlowState, **kwargs) -> dict:
         purchase_price = app.get("purchase_price", 0)
 
     # --- Mortgage payment calculation ---
-    _rate_str = os.getenv("CURRENT_5YR_FIXED_RATE", "0.0489")
-    try:
-        annual_rate = float(_rate_str)
-    except (ValueError, TypeError):
-        log_agent_activity(app_id, "underwriter", "config_warning",
-            f"CURRENT_5YR_FIXED_RATE='{_rate_str}' invalid — using 0.0489")
-        annual_rate = 0.0489
-    log_agent_activity(app_id, "underwriter", "rate_lookup", f"Using rate: {annual_rate:.4f} (5yr Fixed)")
-
     estimated_mortgage_payment = _calculate_mortgage_payment(loan_amount, annual_rate)
 
     # Property costs
@@ -279,6 +305,7 @@ def underwriter_node(state: LendFlowState, **kwargs) -> dict:
             log_agent_activity(app_id, "underwriter", "intervention", "Created credit_score_required intervention")
         update_application_status(app_id, "declined", "Declined: primary credit score unavailable")
         return {
+            "interest_rate": annual_rate,
             "risk_score": 100.0, "risk_tier": "D",
             "decision": "decline",
             "decision_reasoning": "Cannot underwrite: primary credit score unavailable. Manual review required.",
@@ -375,6 +402,7 @@ Risk Tier: {risk_tier}
             log_agent_activity(app_id, "underwriter", "intervention", "Created stress_test_failure intervention")
         update_application_status(app_id, "declined", decision_reasoning)
         return {
+            "interest_rate": annual_rate,
             "gds_ratio": round(gds, 4), "tds_ratio": round(tds, 4),
             "stress_gds": round(stress["stress_gds"], 4),
             "stress_tds": round(stress["stress_tds"], 4),
@@ -427,9 +455,17 @@ Risk Tier: {risk_tier}
         _persist["recommendation_reason"] = structured_analysis.get("recommendation_reason")
         _persist["recommendation_confidence"] = structured_analysis.get("confidence")
         _persist["recommended_conditions"] = structured_analysis.get("recommended_conditions", [])
+    update = {"$set": to_storage("applications", _persist)}
+    if not structured_analysis:
+        update["$unset"] = {
+            "recommendedAction": "",
+            "recommendationReason": "",
+            "recommendationConfidence": "",
+            "recommendedConditions": "",
+        }
     coll("applications").update_one(
         {storage_key("applications", "application_id"): app_id},
-        {"$set": to_storage("applications", _persist)},
+        update,
     )
 
     if decision == "escalate":
@@ -454,10 +490,15 @@ Risk Tier: {risk_tier}
             log_agent_activity(app_id, "underwriter", "intervention", "Created escalation advisory intervention")
     elif decision == "decline":
         update_application_status(app_id, "declined", decision_reasoning)
+    elif state.get("autonomy_level") == "suggest":
+        # The underwriter recommendation is not a final approval in suggest
+        # mode. The supervisor will pause at HITL for officer confirmation.
+        update_application_status(app_id, "review", f"Officer confirmation required — {decision_reasoning}")
     else:
         update_application_status(app_id, "approved", decision_reasoning)
 
     return {
+        "interest_rate": annual_rate,
         "gds_ratio": round(gds, 4), "tds_ratio": round(tds, 4),
         "risk_score": risk_score, "risk_tier": risk_tier,
         "policy_citations": [p.get("policy_id", "") for p in policies],

@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { spacing } from '@leafygreen-ui/tokens';
-import { apiGet } from '../../lib/api';
+import { apiGetOrThrow } from '../../lib/api';
 
 const FIELD_ANNOTATIONS = {
   property: 'Nested subdocument — property data co-located, no JOIN needed',
@@ -277,8 +277,10 @@ export default function DocumentModelViewer({ applicationId, borrowerSafe = fals
     if (!applicationId) return;
     let cancelled = false;
 
-    const fetchDoc = () => {
-      apiGet(`/applications/${applicationId}`).then((raw) => {
+    let interval = null;
+    const fetchDoc = async () => {
+      try {
+        const raw = await apiGetOrThrow(`/applications/${applicationId}`);
         if (cancelled || !raw) return;
         const data = borrowerSafe ? sanitizeDoc(raw) : raw;
         const changes = detectChanges(prevDocRef.current, data);
@@ -286,12 +288,18 @@ export default function DocumentModelViewer({ applicationId, borrowerSafe = fals
         prevDocRef.current = data;
         setDoc(data);
         setLastUpdated(new Date());
-      });
+      } catch (err) {
+        if (err?.status === 404) {
+          cancelled = true;
+          if (interval) clearInterval(interval);
+          setDoc(null);
+        }
+      }
     };
 
     fetchDoc();
-    const interval = setInterval(fetchDoc, 3000);
-    return () => { cancelled = true; clearInterval(interval); };
+    interval = setInterval(fetchDoc, 3000);
+    return () => { cancelled = true; if (interval) clearInterval(interval); };
   }, [applicationId, detectChanges, borrowerSafe]);
 
   // Clear change highlights after 3 seconds

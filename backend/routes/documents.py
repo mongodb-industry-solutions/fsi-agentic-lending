@@ -60,8 +60,13 @@ def _validate_doc_id(doc_id: str):
 
 @router.get("/applications/{app_id}/documents")
 async def list_documents(app_id: str):
-    """List all documents for an application."""
+    """List documents for an existing application, including an empty list."""
     _validate_app_id(app_id)
+    app = coll("applications").find_one(
+        {storage_key("applications", "application_id"): app_id}, {"_id": 1}
+    )
+    if not app:
+        raise HTTPException(status_code=404, detail="Application not found")
     return document_service.list_documents(app_id)
 
 
