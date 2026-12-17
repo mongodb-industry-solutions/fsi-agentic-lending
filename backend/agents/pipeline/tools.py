@@ -126,6 +126,18 @@ def run_risk_aggregation(application_id: str) -> dict:
                     ]},
                 }},
                 {"$sort": {"session_priority": 1, "_id": 1}},
+                # Select one report per borrower (application-owned clone first),
+                # then restore the loan's PRIMARY/CO_APPLICANT order before the
+                # outer pipeline reads scores by array position.
+                {"$group": {
+                    "_id": "$" + storage_key("credit_reports", "borrower_id"),
+                    "report": {"$first": "$$ROOT"},
+                }},
+                {"$addFields": {
+                    "borrower_order": {"$indexOfArray": ["$$borrower_ids", "$_id"]},
+                }},
+                {"$sort": {"borrower_order": 1}},
+                {"$replaceRoot": {"newRoot": "$report"}},
             ],
             "as": "credit_data",
         }},

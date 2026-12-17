@@ -104,3 +104,22 @@ def test_clone_source_excludes_other_application_clones():
         {"applicationId": {"$exists": False}},
         {"applicationId": "APP-2026-00001"},
     ]
+
+
+def test_aggregation_dedupes_reports_and_restores_borrower_order():
+    from agents.pipeline import tools
+
+    applications = MagicMock()
+    applications.aggregate.return_value = iter([])
+    with patch.object(tools, "coll", return_value=applications), \
+         patch.object(tools, "log_agent_activity"):
+        tools.run_risk_aggregation("APP-A")
+
+    pipeline = applications.aggregate.call_args.args[0]
+    credit_stages = pipeline[1]["$lookup"]["pipeline"]
+    assert {"$group": {"_id": "$borrowerId", "report": {"$first": "$$ROOT"}}} in credit_stages
+    assert {"$addFields": {
+        "borrower_order": {"$indexOfArray": ["$$borrower_ids", "$_id"]},
+    }} in credit_stages
+    assert {"$sort": {"borrower_order": 1}} in credit_stages
+    assert credit_stages[-1] == {"$replaceRoot": {"newRoot": "$report"}}

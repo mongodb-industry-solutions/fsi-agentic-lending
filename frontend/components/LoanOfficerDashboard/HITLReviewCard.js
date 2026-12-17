@@ -78,9 +78,15 @@ export function HITLReviewCard({ applicationId, appDetail, queueData, onApprove,
   const [modFields, setModFields] = useState({ rate: 4.89, conditions: '', loanAmount: '' });
   const [submitting, setSubmitting] = useState(false);
   const contextGenerationRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const app = hitlContext?.application || appDetail || {};
   const activityTrail = hitlContext?.activity_trail || [];
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   useEffect(() => {
     const effectiveRate = Number(app.interest_rate);
@@ -154,9 +160,14 @@ export function HITLReviewCard({ applicationId, appDetail, queueData, onApprove,
       addToast({ type: 'info', title: 'Re-underwriting with Modified Terms', message: parts.join(' · ') });
     }
     try {
-      // The parent moves to the pipeline view during re-underwriting and mounts
-      // a fresh review card if another interrupt is returned.
-      return await onApprove(details);
+      const result = await onApprove(details);
+      // The parent normally unmounts this card during re-underwriting and mounts
+      // a fresh one on another interrupt. If it stays mounted, refresh here;
+      // the guard avoids duplicate state updates from the unmounted instance.
+      if (mountedRef.current && (result?.hitl_pending || result?.status === 'review')) {
+        await fetchContext();
+      }
+      return result;
     } finally { setSubmitting(false); }
   };
 
