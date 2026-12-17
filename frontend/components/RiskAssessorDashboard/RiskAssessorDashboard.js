@@ -12,11 +12,11 @@
  * fallback, and the finished report carries a rating gauge, per-dimension
  * rating bars, and a follow-up Q&A box.
  */
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { palette } from "@leafygreen-ui/palette";
 import { spacing } from "@leafygreen-ui/tokens";
 import Icon from "@leafygreen-ui/icon";
-import { apiPost, apiSSE } from "../../lib/api";
+import { apiGet, apiPost, apiSSE } from "../../lib/api";
 import MapPicker from "./MapPicker";
 import { EXAMPLE_SCENARIOS } from "./exampleScenarios";
 import { RiskGauge, RiskBar, RATING_COLORS } from "./RiskMeter";
@@ -36,6 +36,7 @@ const DIMENSION_LABELS = {
 };
 
 const STAGES = [
+  { key: "flood", title: "Querying historical flood records with MongoDB" },
   { key: "plan", title: "Analyzing business plan & financial signals" },
   { key: "llm", title: "Drafting assessment memo" },
   { key: "validate", title: "Validating report structure" },
@@ -100,6 +101,79 @@ function SectionPanel({ title, children, style }) {
   );
 }
 
+function formatFloodDistance(distance) {
+  if (distance === null || distance === undefined || !Number.isFinite(Number(distance))) {
+    return "—";
+  }
+  const meters = Number(distance);
+  return meters >= 1000 ? `${(meters / 1000).toFixed(2)} km` : `${Math.round(meters)} m`;
+}
+
+function FloodEvidencePanel({ evidence }) {
+  if (!evidence) return null;
+  const available = evidence.status === "ok" && !!evidence.summary;
+  const summary = available ? evidence.summary : null;
+  const count = summary?.count ?? 0;
+  const radius = evidence?.radius_km ?? 10;
+  const sinceYear = evidence?.since_year ?? 2016;
+  const throughYear = evidence?.data_through_year ?? 2020;
+  const stats = summary
+    ? [
+        [count, `Records within ${radius} km`],
+        [formatFloodDistance(summary.nearest_distance_m), "Nearest record"],
+        [summary.within_5km ?? 0, "Within 5 km"],
+        [summary.between_5_and_10km ?? 0, "Between 5–10 km"],
+      ]
+    : [];
+
+  return (
+    <SectionPanel title="Historical Flood Evidence" style={{ marginBottom: spacing[3] }}>
+      <div style={{ marginBottom: spacing[2] }}>
+        MongoDB geospatial search · {radius} km radius · Historical coverage: {sinceYear}–{throughYear}
+      </div>
+      {!available ? (
+        <div>
+          <strong style={{ color: "var(--text-primary)" }}>Unavailable:</strong> historical flood
+          records could not be queried for this assessment. No flood-record conclusion can be drawn
+          from this dataset; this is different from a successful search with zero records.
+        </div>
+      ) : (
+        <>
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))",
+              gap: spacing[3],
+              marginBottom: spacing[2],
+            }}
+          >
+            {stats.map(([value, label]) => (
+              <div key={label}>
+                <div style={{ color: "var(--text-primary)", fontSize: 16, fontWeight: 700 }}>
+                  {value}
+                </div>
+                <div style={{ fontSize: 11 }}>{label}</div>
+              </div>
+            ))}
+          </div>
+          {count === 0 ? (
+            <div>
+              <strong style={{ color: "var(--text-primary)" }}>No records found:</strong> the
+              historical search completed successfully, but found no flood records within {radius} km
+              during {sinceYear}–{throughYear}.
+            </div>
+          ) : (
+            <div>
+              {count} historical flood {count === 1 ? "record" : "records"} found within {radius} km;
+              the nearest is {formatFloodDistance(summary.nearest_distance_m)} away.
+            </div>
+          )}
+        </>
+      )}
+    </SectionPanel>
+  );
+}
+
 export default function RiskAssessorDashboard({ active }) {
   const [location, setLocation] = useState(null);
   const [description, setDescription] = useState("");
@@ -111,8 +185,56 @@ export default function RiskAssessorDashboard({ active }) {
   const [followups, setFollowups] = useState([]);
   const [followupInput, setFollowupInput] = useState("");
   const [followupLoading, setFollowupLoading] = useState(false);
+  const [floodContext, setFloodContext] = useState(null);
+  const [floodLoading, setFloodLoading] = useState(false);
+  const [floodError, setFloodError] = useState(null);
+  const floodRequestRef = useRef(0);
+  const locationLat = location?.lat;
+  const locationLng = location?.lng;
 
   const canSubmit = !!location && description.trim().length > 0 && !submitting;
+
+  useEffect(() => {
+    const requestId = ++floodRequestRef.current;
+    let cancelled = false;
+
+    if (locationLat === null || locationLat === undefined ||
+        locationLng === null || locationLng === undefined) {
+      setFloodContext(null);
+      setFloodLoading(false);
+      setFloodError(null);
+      return () => { cancelled = true; };
+    }
+
+    setFloodContext(null);
+    setFloodLoading(true);
+    setFloodError(null);
+
+    const loadFloodContext = async () => {
+      try {
+        const context = await apiGet(
+          `/risk-assessment/flood-context?latitude=${locationLat}&longitude=${locationLng}`
+        );
+        if (cancelled || requestId !== floodRequestRef.current) return;
+        if (context?.status === "ok") {
+          setFloodContext(context);
+        } else {
+          setFloodContext(null);
+          setFloodError("Historical flood records are unavailable for this location.");
+        }
+      } catch {
+        if (!cancelled && requestId === floodRequestRef.current) {
+          setFloodContext(null);
+          setFloodError("Historical flood records are unavailable for this location.");
+        }
+      } finally {
+        if (!cancelled && requestId === floodRequestRef.current) setFloodLoading(false);
+      }
+    };
+
+    loadFloodContext();
+    return () => { cancelled = true; };
+  }, [locationLat, locationLng]);
 
   const handleExample = () => {
     const next = (exampleIndex + 1) % EXAMPLE_SCENARIOS.length;
@@ -124,6 +246,7 @@ export default function RiskAssessorDashboard({ active }) {
   };
 
   const handleClear = () => {
+    floodRequestRef.current += 1;
     setLocation(null);
     setDescription("");
     setReport(null);
@@ -132,6 +255,9 @@ export default function RiskAssessorDashboard({ active }) {
     setExampleIndex(-1);
     setFollowups([]);
     setFollowupInput("");
+    setFloodContext(null);
+    setFloodLoading(false);
+    setFloodError(null);
   };
 
   const submitAssessment = () => {
@@ -300,6 +426,8 @@ export default function RiskAssessorDashboard({ active }) {
             </div>
           </SectionPanel>
         )}
+
+        <FloodEvidencePanel evidence={report.flood_evidence} />
 
         {report.markdown ? (
           <SectionPanel title="Risk‑Assessment Memo">
@@ -522,7 +650,14 @@ export default function RiskAssessorDashboard({ active }) {
           >
             1 · Business location (USA)
           </div>
-          <MapPicker value={location} onChange={setLocation} active={active} />
+          <MapPicker
+            value={location}
+            onChange={setLocation}
+            active={active}
+            floodContext={floodContext}
+            floodLoading={floodLoading}
+            floodError={floodError}
+          />
         </div>
 
         <div style={{ display: "flex", flexDirection: "column" }}>

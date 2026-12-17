@@ -47,6 +47,7 @@ function StatePill({ state }) {
     current: { label: 'Live', color: 'var(--agent-cyan)', bg: 'var(--agent-cyan-dim)' },
     hitl: { label: 'Awaiting', color: 'var(--hitl-amber)', bg: 'var(--hitl-amber-dim)' },
     declined: { label: 'Declined', color: 'var(--danger)', bg: 'var(--danger-dim)' },
+    error: { label: 'Error', color: 'var(--danger)', bg: 'var(--danger-dim)' },
     future: { label: 'Pending', color: 'var(--text-dim)', bg: 'var(--bg-raised)' },
   };
   const s = map[state] || map.future;
@@ -93,7 +94,7 @@ function StageBox({
   const accent = state === 'complete' ? 'var(--success)'
     : state === 'current' ? 'var(--agent-cyan)'
     : state === 'hitl' ? 'var(--hitl-amber)'
-    : state === 'declined' ? 'var(--danger)'
+    : state === 'declined' || state === 'error' ? 'var(--danger)'
     : 'var(--border-dim)';
 
   return (
@@ -189,7 +190,8 @@ export function PipelineStepTracker({
   const effectiveStage = approved
     ? WORKFLOW_STAGES.length - 1
     : stage === -1 ? -1 : Math.max(0, Math.min(stage, WORKFLOW_STAGES.length - 1));
-  const isDeclined = approved && approvalDetails?.mode === 'declined';
+  const isDeclined = approved && ['declined', 'auto_declined'].includes(approvalDetails?.mode);
+  const isError = approved && approvalDetails?.mode === 'error';
 
   // Auto-expand the active stage; let the officer override by clicking.
   const activeIdx = hitlReached && !approved ? 2 : effectiveStage;
@@ -200,6 +202,7 @@ export function PipelineStepTracker({
 
   const stageState = (i) => {
     if (approved) {
+      if (i === 2 && isError) return 'error';
       if (i === 2 && isDeclined) return 'declined';
       return i <= effectiveStage ? 'complete' : 'future';
     }

@@ -21,15 +21,73 @@ const inUsBounds = (lat, lng) =>
   lat >= US_BOUNDS.minLat && lat <= US_BOUNDS.maxLat &&
   lng >= US_BOUNDS.minLng && lng <= US_BOUNDS.maxLng;
 
-export default function MapPicker({ value, onChange, active }) {
+const formatEventDistance = (distance) => {
+  if (distance === null || distance === undefined || !Number.isFinite(Number(distance))) {
+    return 'Not recorded';
+  }
+  const meters = Number(distance);
+  return meters >= 1000 ? `${(meters / 1000).toFixed(2)} km` : `${Math.round(meters)} m`;
+};
+
+const appendPopupRow = (container, label, value) => {
+  const row = document.createElement('div');
+  row.style.marginTop = '3px';
+  const name = document.createElement('strong');
+  name.textContent = `${label}: `;
+  const text = document.createElement('span');
+  text.textContent = value === null || value === undefined || value === ''
+    ? 'Not recorded'
+    : String(value);
+  row.append(name, text);
+  container.appendChild(row);
+};
+
+const createFloodPopup = (event) => {
+  // DOM text nodes keep database/Nominatim strings from becoming popup HTML.
+  const content = document.createElement('div');
+  content.style.fontFamily = 'var(--font-display)';
+  content.style.fontSize = '11px';
+  content.style.lineHeight = '1.5';
+  content.style.minWidth = '170px';
+  const title = document.createElement('div');
+  title.style.fontWeight = '700';
+  title.textContent = 'Historical flood record';
+  content.appendChild(title);
+  appendPopupRow(content, 'Year', event.year);
+  appendPopupRow(content, 'Distance', formatEventDistance(event.distance_m));
+  appendPopupRow(
+    content,
+    'State / location',
+    [event.state, event.location].filter(Boolean).join(' · ')
+  );
+  appendPopupRow(content, 'Cause', event.cause);
+  appendPopupRow(content, 'Damage', event.damage);
+  appendPopupRow(
+    content,
+    'Source',
+    [event.source, event.source_db].filter(Boolean).join(' · ')
+  );
+  return content;
+};
+
+export default function MapPicker({
+  value,
+  onChange,
+  active,
+  floodContext,
+  floodLoading,
+  floodError,
+}) {
   const containerRef = useRef(null);
   const mapRef = useRef(null);
   const leafletRef = useRef(null);
   const markerRef = useRef(null);
+  const floodLayerRef = useRef(null);
   const lastEmittedRef = useRef(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
+  const [mapReady, setMapReady] = useState(false);
   const [searchText, setSearchText] = useState('');
   const [results, setResults] = useState([]);
   const [searching, setSearching] = useState(false);
@@ -54,6 +112,10 @@ export default function MapPicker({ value, onChange, active }) {
       }).addTo(map);
     }
     if (fit) map.flyTo([lat, lng], Math.max(map.getZoom(), 13), { duration: 0.8 });
+  }, []);
+
+  const clearFloodLayers = useCallback(() => {
+    if (floodLayerRef.current) floodLayerRef.current.clearLayers();
   }, []);
 
   /* ---------- map mount ---------- */
@@ -83,6 +145,7 @@ export default function MapPicker({ value, onChange, active }) {
         reverseGeocode(lat, lng);
       });
       mapRef.current = map;
+      setMapReady(true);
     })();
     return () => {
       cancelled = true;
@@ -90,6 +153,7 @@ export default function MapPicker({ value, onChange, active }) {
         mapRef.current.remove();
         mapRef.current = null;
         markerRef.current = null;
+        floodLayerRef.current = null;
       }
     };
   }, [placePin]);
@@ -105,11 +169,69 @@ export default function MapPicker({ value, onChange, active }) {
 
   /* ---------- external value changes (Example button) ---------- */
   useEffect(() => {
-    if (!value || !mapRef.current || !leafletRef.current) return;
+    if (!value || !mapReady || !mapRef.current || !leafletRef.current) return;
     if (lastEmittedRef.current === value) return; // came from us
     lastEmittedRef.current = value;
     placePin(leafletRef.current, mapRef.current, value.lat, value.lng, true);
-  }, [value, placePin]);
+  }, [value, mapReady, placePin]);
+
+  /* ---------- historical flood layers ---------- */
+  const valueLat = value?.lat;
+  const valueLng = value?.lng;
+
+  useEffect(() => {
+    clearFloodLayers();
+  }, [valueLat, valueLng, clearFloodLayers]);
+
+  useEffect(() => {
+    clearFloodLayers();
+    const map = mapRef.current;
+    const L = leafletRef.current;
+    if (!mapReady || !map || !L || floodContext?.status !== 'ok' ||
+        valueLat === null || valueLat === undefined ||
+        valueLng === null || valueLng === undefined) return;
+
+    const selectedLat = Number(valueLat);
+    const selectedLng = Number(valueLng);
+    const centerLat = Number(floodContext.center?.latitude ?? selectedLat);
+    const centerLng = Number(floodContext.center?.longitude ?? selectedLng);
+    const radiusKm = Number(floodContext.radius_km ?? 10);
+    if (![selectedLat, selectedLng, centerLat, centerLng, radiusKm].every(Number.isFinite) ||
+        radiusKm <= 0) return;
+
+    // A response for the previous coordinates must not be drawn on a new pin.
+    if (Math.abs(centerLat - selectedLat) > 0.000001 ||
+        Math.abs(centerLng - selectedLng) > 0.000001) return;
+
+    if (!floodLayerRef.current) {
+      floodLayerRef.current = L.layerGroup().addTo(map);
+    }
+    const layer = floodLayerRef.current;
+    const radiusCircle = L.circle([centerLat, centerLng], {
+      radius: radiusKm * 1000,
+      color: palette.blue.base,
+      weight: 1.5,
+      dashArray: '5 4',
+      fillColor: palette.blue.light1,
+      fillOpacity: 0.1,
+    }).addTo(layer);
+
+    const events = Array.isArray(floodContext.events) ? floodContext.events : [];
+    events.forEach((event) => {
+      const lat = Number(event.latitude);
+      const lng = Number(event.longitude);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+      L.circleMarker([lat, lng], {
+        radius: 5,
+        color: '#fff',
+        weight: 1,
+        fillColor: palette.blue.dark1,
+        fillOpacity: 0.85,
+      }).bindPopup(createFloodPopup(event)).addTo(layer);
+    });
+
+    map.fitBounds(radiusCircle.getBounds(), { padding: [16, 16], maxZoom: 12 });
+  }, [valueLat, valueLng, floodContext, mapReady, clearFloodLayers]);
 
   /* ---------- geocoding helpers ---------- */
   const reverseGeocode = async (lat, lng) => {
@@ -178,6 +300,9 @@ export default function MapPicker({ value, onChange, active }) {
     fontSize: 12,
     outline: 'none',
   };
+  const floodSummary = floodContext?.summary;
+  const floodRadius = floodContext?.radius_km ?? 10;
+  const floodEventCount = Array.isArray(floodContext?.events) ? floodContext.events.length : 0;
 
   return (
     <div style={{ position: 'relative' }}>
@@ -223,6 +348,50 @@ export default function MapPicker({ value, onChange, active }) {
           zIndex: 0, // keep leaflet panes below the fixed header
         }}
       />
+
+      {value && (
+        <div
+          role="status"
+          style={{
+            marginTop: spacing[2],
+            fontSize: 10,
+            lineHeight: 1.5,
+            color: 'var(--text-secondary)',
+          }}
+        >
+          <div style={{ display: 'flex', gap: spacing[3], flexWrap: 'wrap', alignItems: 'center' }}>
+            <span>
+              <span style={{ color: palette.green.dark2, fontSize: 13 }}>●</span> Business location
+            </span>
+            <span>
+              <span style={{ color: palette.blue.dark1, fontSize: 13 }}>●</span> Historical flood record
+            </span>
+            <span>○ {floodRadius} km search radius</span>
+          </div>
+          <div style={{ marginTop: 3 }}>
+            {floodLoading ? (
+              'Querying MongoDB historical flood records…'
+            ) : floodError ? (
+              floodError
+            ) : floodContext ? (
+              <>
+                Historical data {floodContext.since_year ?? 2016}–{floodContext.data_through_year ?? 2020}:{' '}
+                {(floodSummary?.count ?? 0) === 0
+                  ? `no flood records found within ${floodRadius} km`
+                  : `${floodSummary?.count} records within ${floodRadius} km · ${floodSummary?.within_5km ?? 0} within 5 km`}
+                .
+              </>
+            ) : (
+              'Historical flood records will load for the selected location.'
+            )}
+          </div>
+          {floodContext?.truncated && (
+            <div style={{ marginTop: 2 }}>
+              Results truncated — showing {floodEventCount} of {floodSummary?.count ?? floodEventCount} records.
+            </div>
+          )}
+        </div>
+      )}
 
       {results.length > 0 && (
         <div

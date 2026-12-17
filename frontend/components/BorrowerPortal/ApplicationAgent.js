@@ -210,7 +210,7 @@ function CapabilitiesPanel({ id, panelRef, onDismiss, onInvoke }) {
   );
 }
 
-export default function ApplicationAgent({ applicationId, applicationStatus, borrowerProfile, onDocumentUploaded }) {
+export default function ApplicationAgent({ applicationId, applicationStatus, borrowerProfile, onDocumentUploaded, active = true }) {
   const {
     messages,
     input, setInput,
@@ -228,7 +228,7 @@ export default function ApplicationAgent({ applicationId, applicationStatus, bor
     abort,
     dismissWelcome,
     canSend,
-  } = useApplicationChat(applicationId, applicationStatus);
+  } = useApplicationChat(applicationId, applicationStatus, active);
 
   const [showCapabilities, setShowCapabilities] = useState(false);
   const [isOnline, setIsOnline] = useState(true);

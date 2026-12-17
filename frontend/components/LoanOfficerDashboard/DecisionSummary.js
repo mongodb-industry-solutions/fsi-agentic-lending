@@ -160,7 +160,7 @@ function PolicyViolations({ trail }) {
   );
 }
 
-function ProvenanceChain({ trail, approvalDetails, isDeclined }) {
+function ProvenanceChain({ trail, approvalDetails, isDeclined, isError }) {
   const recommendation = (trail || []).find((a) =>
     a.action?.includes('decision') || a.action?.includes('complete') || a.detail?.includes('recommend')
   );
@@ -188,10 +188,10 @@ function ProvenanceChain({ trail, approvalDetails, isDeclined }) {
   }
 
   nodes.push({
-    label: isDeclined ? 'Declined' : 'Approved',
+    label: isError ? 'Error' : isDeclined ? 'Declined' : 'Approved',
     detail: approvalDetails?.rate ? `@ ${approvalDetails.rate}` : '',
-    color: isDeclined ? 'var(--danger)' : 'var(--success)',
-    bg: isDeclined ? 'var(--danger-dim)' : 'var(--success-dim)',
+    color: isDeclined || isError ? 'var(--danger)' : 'var(--success)',
+    bg: isDeclined || isError ? 'var(--danger-dim)' : 'var(--success-dim)',
   });
 
   return (
@@ -249,13 +249,15 @@ export default function DecisionSummary({ applicationId, appDetail, approvalDeta
     });
   }, [applicationId]);
 
-  const isDeclined = approvalDetails?.mode === 'declined';
+  const isDeclined = ['declined', 'auto_declined'].includes(approvalDetails?.mode);
+  const isAutoDeclined = approvalDetails?.mode === 'auto_declined';
+  const isError = approvalDetails?.mode === 'error';
   const isAuto = approvalDetails?.mode === 'auto';
   const isHITL = approvalDetails?.mode === 'recommended' || approvalDetails?.mode === 'modified';
   const isManual = approvalDetails?.mode === 'manual';
 
-  const statusColor = isDeclined ? 'var(--danger)' : 'var(--success)';
-  const statusDimColor = isDeclined ? 'var(--danger-dim)' : 'var(--success-dim)';
+  const statusColor = isDeclined || isError ? 'var(--danger)' : 'var(--success)';
+  const statusDimColor = isDeclined || isError ? 'var(--danger-dim)' : 'var(--success-dim)';
 
   const totalTime = trail && trail.length >= 2 && trail[0].timestamp && trail[trail.length - 1].timestamp
     ? (() => {
@@ -282,22 +284,22 @@ export default function DecisionSummary({ applicationId, appDetail, approvalDeta
             display: 'flex', alignItems: 'center', justifyContent: 'center',
             fontFamily: 'var(--font-display)', fontSize: 18, fontWeight: 800, color: statusColor,
           }}>
-            {isDeclined ? '\u2715' : '\u2713'}
+            {isDeclined || isError ? '\u2715' : '\u2713'}
           </div>
           <div>
             <div style={{ fontFamily: 'var(--font-display)', fontWeight: 800, fontSize: 'var(--text-md)', color: statusColor }}>
-              {isDeclined ? 'APPLICATION DECLINED' : 'LOAN APPROVED'}
+              {isError ? 'DECISION ERROR' : isDeclined ? 'APPLICATION DECLINED' : 'LOAN APPROVED'}
             </div>
             <div style={{ fontSize: 10, color: 'var(--text-secondary)' }}>
               {appName} · {appDetail?.product || ''}
               {approvalDetails?.rate && ` @ ${approvalDetails.rate}`}
-              {!isAuto && officer?.full_name && ` · Reviewed by ${officer.full_name}`}
+              {!isAuto && !isAutoDeclined && !isError && officer?.full_name && ` · Reviewed by ${officer.full_name}`}
             </div>
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: spacing[2] }}>
           <Badge variant={isAuto ? 'blue' : isHITL ? 'yellow' : isManual ? 'lightgray' : 'red'}>
-            {isAuto ? 'Auto-Approved' : isHITL ? 'Officer Reviewed' : isManual ? 'Manual' : 'Declined'}
+            {isError ? 'Error' : isAuto ? 'Auto-Approved' : isAutoDeclined ? 'Auto-Declined' : isHITL ? 'Officer Reviewed' : isManual ? 'Manual' : 'Declined'}
           </Badge>
           {totalTime && (
             <span style={{ fontFamily: 'var(--font-mono)', fontSize: 9, color: 'var(--text-dim)' }}>
@@ -307,11 +309,17 @@ export default function DecisionSummary({ applicationId, appDetail, approvalDeta
         </div>
       </div>
 
+      {isError && (
+        <div role="alert" style={{ marginBottom: spacing[3], color: 'var(--danger)', fontSize: 12 }}>
+          {approvalDetails?.statusDetail || 'The pipeline could not complete this decision. Please retry or review the activity log.'}
+        </div>
+      )}
+
       {/* Decision Provenance Chain */}
-      <ProvenanceChain trail={trail} approvalDetails={approvalDetails} isDeclined={isDeclined} />
+      <ProvenanceChain trail={trail} approvalDetails={approvalDetails} isDeclined={isDeclined} isError={isError} />
 
       {/* Post-approval micro-progression — only renders on real closing/funded status */}
-      {!isDeclined && <PostApprovalProgression active={!isDeclined} status={appDetail?.status} />}
+      {!isDeclined && !isError && <PostApprovalProgression active status={appDetail?.status} />}
 
       {/* Officer modifications (HITL) */}
       {(isHITL || isManual) && (
@@ -563,7 +571,7 @@ export default function DecisionSummary({ applicationId, appDetail, approvalDeta
               const payload = {
                 applicationId,
                 appName,
-                decision: isDeclined ? 'declined' : 'approved',
+                decision: isError ? 'error' : isDeclined ? 'declined' : 'approved',
                 mode: approvalDetails?.mode || 'unknown',
                 approvalDetails,
                 trail,
