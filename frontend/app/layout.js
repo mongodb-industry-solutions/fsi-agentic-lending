@@ -1,31 +1,33 @@
 import "./globals.css";
 import { Providers } from "./providers";
-import { DM_Sans, Manrope, JetBrains_Mono, Source_Code_Pro } from 'next/font/google';
+import localFont from 'next/font/local';
 
-const dmSans = DM_Sans({
-  subsets: ['latin'],
-  weight: ['400', '500', '600', '700'],
+// Checked-in variable fonts keep production/Kaniko builds independent of
+// Google Fonts network access. Licenses are included alongside the WOFF2 files.
+const dmSans = localFont({
+  src: './fonts/DMSans-latin.woff2',
+  weight: '400 700',
   variable: '--font-body',
   display: 'swap',
 });
 
-const manrope = Manrope({
-  subsets: ['latin'],
-  weight: ['400', '500', '600', '700', '800'],
+const manrope = localFont({
+  src: './fonts/Manrope-latin.woff2',
+  weight: '400 800',
   variable: '--font-display-fallback',
   display: 'swap',
 });
 
-const jetbrainsMono = JetBrains_Mono({
-  subsets: ['latin'],
-  weight: ['400', '500', '600', '700'],
+const jetbrainsMono = localFont({
+  src: './fonts/JetBrainsMono-latin.woff2',
+  weight: '400 700',
   variable: '--font-mono-fallback',
   display: 'swap',
 });
 
-const sourceCodePro = Source_Code_Pro({
-  subsets: ['latin'],
-  weight: ['400', '500', '600', '700'],
+const sourceCodePro = localFont({
+  src: './fonts/SourceCodePro-latin.woff2',
+  weight: '400 700',
   variable: '--font-mono',
   display: 'swap',
 });
