@@ -821,6 +821,9 @@ async def applications_ws(websocket: WebSocket):
     db = get_db()
     stream = None
     stop_event = asyncio.Event()
+    change_pipeline = [
+        {"$match": {"operationType": {"$in": ["insert", "update", "replace", "delete"]}}}
+    ]
     # Single send-queue so only the sender task ever calls websocket.send_json.
     # Starlette WebSockets are NOT safe for concurrent sends from multiple tasks.
     send_queue: asyncio.Queue = asyncio.Queue(maxsize=500)
@@ -875,23 +878,13 @@ async def applications_ws(websocket: WebSocket):
         """
         nonlocal stream
         MAX_RESUME_RETRIES = 3
-        pipeline = [
-            {"$match": {"operationType": {"$in": ["insert", "update", "replace", "delete"]}}}
-        ]
         last_resume_token = None
         resume_retries = 0
         use_polling = False
 
         try:
-            # Initial open; degrade to polling if change streams are unavailable
-            try:
-                stream = await asyncio.to_thread(
-                    lambda: coll("applications").watch(pipeline, full_document="updateLookup")
-                )
-            except Exception:
-                stream = None
-                use_polling = True
-
+            # The initial stream is opened before the queue snapshot. If that open
+            # failed, retry here before degrading to the polling fallback.
             # Change-stream loop with resume-on-error
             while not use_polling and not stop_event.is_set():
                 if stream is None:
@@ -905,7 +898,7 @@ async def applications_ws(websocket: WebSocket):
                     try:
                         stream = await asyncio.to_thread(
                             lambda: coll("applications").watch(
-                                pipeline,
+                                change_pipeline,
                                 full_document="updateLookup",
                                 resume_after=last_resume_token,
                             )
@@ -1007,6 +1000,20 @@ async def applications_ws(websocket: WebSocket):
             stop_event.set()
 
     try:
+        # Open the change stream BEFORE reading the snapshot. Status writes that
+        # race the snapshot are then already covered by the stream instead of
+        # falling into the old snapshot-then-watch gap. If streams are unavailable,
+        # change_producer retries and then uses its polling fallback.
+        try:
+            stream = await asyncio.to_thread(
+                lambda: coll("applications").watch(
+                    change_pipeline,
+                    full_document="updateLookup",
+                )
+            )
+        except Exception:
+            stream = None
+
         # Initial snapshot BEFORE we start the tasks so clients see it
         # synchronously on connect.
         initial_apps = await asyncio.to_thread(application_service.list_applications, limit=None)
