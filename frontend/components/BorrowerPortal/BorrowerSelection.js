@@ -159,7 +159,7 @@ const BORROWER_PROFILES = [
     existingDebt: '350',
     creditScore: '760',
     seedApplicationId: 'APP-2026-00005',
-    pipelineHint: 'Doc Issue \u2192 Fix \u2192 Approve',
+    pipelineHint: 'Doc Issue \u2192 Fix \u2192 Review',
     narrative: 'Strong finances but incomplete documentation \u2014 AI detects missing pay stubs, pauses processing, and guides resolution via chat before approving.',
     riskFactors: ['Missing pay stubs blocks pipeline', 'Strong credit (760)', 'Expect: Upload \u2192 re-evaluate \u2192 auto-approve'],
   },

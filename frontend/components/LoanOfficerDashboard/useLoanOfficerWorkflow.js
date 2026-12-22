@@ -112,6 +112,9 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
   const [streamConnected, setStreamConnected] = useState(false);
   const [streamError, setStreamError] = useState(false);
   const activitySSERef = useRef(null);
+  // Version of the latest authoritative queue update. REST reconciliation
+  // responses from an older version must not overwrite newer WS/detail data.
+  const queueUpdateVersionRef = useRef(0);
   const stageTimestampsRef = useRef({});
   const [stageTimestamps, setStageTimestamps] = useState({});
   // Mirror of workflowStage for synchronous reads inside event handlers so
@@ -146,6 +149,7 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
   const snapshotReceived = useRef(false);
   const selectedAppRef = useRef(selectedApp);
   selectedAppRef.current = selectedApp;
+  const selectedDetailRequestRef = useRef({ applicationId: null, sequence: 0 });
   const decisionStatusRef = useRef({ applicationId: null, status: null });
   const liveApplicationsRef = useRef(liveApplications);
   liveApplicationsRef.current = liveApplications;
@@ -164,6 +168,40 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
     setSelectedApp(null);
     setSelectedAppDetail(null);
   }, [addToast]);
+
+  // Refresh both the detail and the queue's operational status for the selected
+  // application. Activity events use this as an invalidation signal, so a missed
+  // queue-WS change cannot leave the center pane stuck at underwriting.
+  const refreshSelectedApplication = useCallback(async (applicationId) => {
+    if (!applicationId || selectedAppRef.current !== applicationId || isDemoSeed(applicationId)) return;
+    const sequence = selectedDetailRequestRef.current.sequence + 1;
+    selectedDetailRequestRef.current = { applicationId, sequence };
+    const isCurrentRequest = () => (
+      selectedAppRef.current === applicationId
+      && selectedDetailRequestRef.current.applicationId === applicationId
+      && selectedDetailRequestRef.current.sequence === sequence
+    );
+    try {
+      const detail = await apiGetOrThrow(`/applications/${applicationId}`);
+      if (!detail || !isCurrentRequest()) return;
+      queueUpdateVersionRef.current += 1;
+      setSelectedAppDetail(detail);
+      setLiveApplications((prev) => prev.map((item) => (
+        item.application_id === applicationId
+          ? {
+            ...item,
+            status: detail.status || item.status,
+            updated_at: detail.updated_at || item.updated_at,
+            risk_score: detail.risk_score ?? item.risk_score,
+            risk_tier: detail.risk_tier ?? item.risk_tier,
+            decision_ms: detail.decision_ms ?? item.decision_ms,
+          }
+          : item
+      )));
+    } catch (err) {
+      if (err?.status === 404 && isCurrentRequest()) handleMissingSelection(applicationId);
+    }
+  }, [handleMissingSelection]);
 
   // Advance the stage pointer and record its entry timestamp. All side
   // effects happen outside setState updaters to stay StrictMode-safe.
@@ -209,37 +247,65 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
     });
   }, []);
 
-  // Real-time application queue via WebSocket + MongoDB Change Stream,
-  // with REST fallback when WebSocket cannot connect through Next.js proxy.
+  // Real-time application queue via WebSocket + MongoDB Change Stream, with a
+  // permanent REST reconciliation safety net. A successful WS snapshot proves
+  // connectivity, not gap-free delivery, so polling must continue afterwards.
   // Gated on `active` to avoid connections when the officer tab is hidden.
   useEffect(() => {
     if (!active) return;
 
     snapshotReceived.current = false;
+    queueUpdateVersionRef.current = 0;
     let pollInterval = null;
+    let cancelled = false;
+    let requestInFlight = false;
     const reconcileApplications = (apps) => {
       setLiveApplications(apps);
-      if (selectedAppRef.current
-        && !isDemoSeed(selectedAppRef.current)
-        && !apps.some((app) => app.application_id === selectedAppRef.current)) {
-        handleMissingSelection(selectedAppRef.current);
+      const selectedId = selectedAppRef.current;
+      if (selectedId
+        && !isDemoSeed(selectedId)
+        && !apps.some((app) => app.application_id === selectedId)) {
+        handleMissingSelection(selectedId);
+        return;
+      }
+
+      // Keep the center-pane detail in step with queue reconciliation, but avoid
+      // a detail request on every poll when nothing changed.
+      const previous = liveApplicationsRef.current.find((app) => app.application_id === selectedId);
+      const current = apps.find((app) => app.application_id === selectedId);
+      if (current && (!previous
+        || previous.status !== current.status
+        || previous.updated_at !== current.updated_at)) {
+        refreshSelectedApplication(selectedId);
       }
     };
 
-    apiGet('/applications?limit=0').then((apps) => {
-      if (Array.isArray(apps) && !snapshotReceived.current) {
-        reconcileApplications(apps);
+    const fetchApplications = async () => {
+      if (cancelled || requestInFlight) return;
+      requestInFlight = true;
+      const requestVersion = queueUpdateVersionRef.current;
+      try {
+        const apps = await apiGet('/applications?limit=0');
+        // Do not let a slower REST response overwrite newer WS/detail data.
+        if (!cancelled && Array.isArray(apps) && queueUpdateVersionRef.current === requestVersion) {
+          reconcileApplications(apps);
+        }
+      } finally {
+        requestInFlight = false;
       }
-    }).catch(() => {});
+    };
+
+    fetchApplications();
 
     const ws = apiWebSocket('/applications/ws', {
       onMessage: (data) => {
         if (data.type === 'snapshot') {
+          queueUpdateVersionRef.current += 1;
           snapshotReceived.current = true;
-          if (pollInterval) { clearInterval(pollInterval); pollInterval = null; }
           const apps = data.applications ?? [];
           reconcileApplications(apps);
         } else if (data.type === 'change' && snapshotReceived.current) {
+          queueUpdateVersionRef.current += 1;
           const app = data.application;
           if (data.operation === 'delete' && app) {
             const selected = liveApplicationsRef.current.find(
@@ -265,33 +331,21 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
               return [app, ...prev];
             });
             if (app.application_id === selectedAppRef.current) {
-              apiGetOrThrow(`/applications/${app.application_id}`).then((detail) => {
-                if (detail && selectedAppRef.current === app.application_id) {
-                  setSelectedAppDetail(detail);
-                }
-              }).catch((err) => {
-                if (err?.status === 404) handleMissingSelection(app.application_id);
-              });
+              refreshSelectedApplication(app.application_id);
             }
           }
         }
       },
     });
 
-    pollInterval = setInterval(() => {
-      if (snapshotReceived.current) { clearInterval(pollInterval); pollInterval = null; return; }
-      apiGet('/applications?limit=0').then((apps) => {
-        if (Array.isArray(apps) && !snapshotReceived.current) {
-          reconcileApplications(apps);
-        }
-      }).catch(() => {});
-    }, 10000);
+    pollInterval = setInterval(fetchApplications, 10000);
 
     return () => {
+      cancelled = true;
       ws.close();
       if (pollInterval) clearInterval(pollInterval);
     };
-  }, [active, handleMissingSelection]);
+  }, [active, handleMissingSelection, refreshSelectedApplication]);
 
   useEffect(() => {
     if (!active) return;
@@ -311,16 +365,9 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
       setSelectedAppDetail(getDemoSeedDetail(selectedApp));
       return;
     }
-    let cancelled = false;
     setSelectedAppDetail(null);
-    apiGetOrThrow(`/applications/${selectedApp}`).then((data) => {
-      if (!cancelled) setSelectedAppDetail(data);
-    }).catch((err) => {
-      if (cancelled) return;
-      if (err?.status === 404) handleMissingSelection(selectedApp);
-    });
-    return () => { cancelled = true; };
-  }, [selectedApp, isSeedSelection, handleMissingSelection]);
+    refreshSelectedApplication(selectedApp);
+  }, [selectedApp, isSeedSelection, refreshSelectedApplication]);
 
   // Merge the decorative seed apps ahead of the real queue for display + stats.
   // Kept separate from `liveApplications` so internal selection/WS-matching logic
@@ -420,8 +467,16 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
         if (entry.kind === 'node_complete' && entry.output) {
           setLiveAgentOutput((prev) => ({ ...prev, ...entry.output }));
         }
-        // Completion is a progress event, not an approval decision. Queue
-        // status and the HITL response are the authoritative outcome sources.
+
+        // Activity is an invalidation signal, not the decision authority. These
+        // events are persisted adjacent to the final status write, so refetch the
+        // operational status immediately instead of waiting for the queue WS or
+        // the next reconciliation tick. Never infer approval from completion.
+        const shouldRefreshDecision = entry.kind === 'activity' && (
+          (entry.agent === 'hitl_gate' && entry.action === 'interrupt')
+          || entry.action === 'pipeline_complete'
+        );
+        if (shouldRefreshDecision) refreshSelectedApplication(selectedApp);
       },
       {
         onConnect: () => { setStreamConnected(true); setStreamError(false); },
@@ -437,7 +492,7 @@ export function useLoanOfficerWorkflow(addToast, active = true) {
       if (handle) handle.close();
       activitySSERef.current = null;
     };
-  }, [selectedApp, isSeedSelection, appendActivityEvents, advanceStage]);
+  }, [selectedApp, isSeedSelection, appendActivityEvents, advanceStage, refreshSelectedApplication]);
 
   // ── Reset everything when selected app changes ─────────────────────────
   useEffect(() => {

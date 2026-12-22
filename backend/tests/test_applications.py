@@ -97,6 +97,51 @@ def test_queue_change_message_includes_delete_identity():
     }
 
 
+async def test_queue_ws_opens_change_stream_before_snapshot(monkeypatch):
+    """A status write racing connection setup must be covered by the stream."""
+    from fastapi import WebSocketDisconnect
+    import routes.applications as routes_mod
+
+    events = []
+
+    class FakeStream:
+        def try_next(self):
+            return None
+
+        def close(self):
+            pass
+
+    class FakeCollection:
+        def watch(self, *args, **kwargs):
+            events.append("watch")
+            return FakeStream()
+
+    class FakeWebSocket:
+        async def accept(self):
+            pass
+
+        async def send_json(self, message):
+            events.append(f"send:{message['type']}")
+
+        async def receive_text(self):
+            raise WebSocketDisconnect()
+
+        async def close(self, *args, **kwargs):
+            pass
+
+    def list_applications(*args, **kwargs):
+        events.append("snapshot-read")
+        return []
+
+    monkeypatch.setattr(routes_mod, "get_db", lambda: MagicMock())
+    monkeypatch.setattr(routes_mod, "coll", lambda name: FakeCollection())
+    monkeypatch.setattr(routes_mod.application_service, "list_applications", list_applications)
+
+    await routes_mod.applications_ws(FakeWebSocket())
+
+    assert events[:3] == ["watch", "snapshot-read", "send:snapshot"]
+
+
 def test_list_applications_supports_uncapped_queue_reconciliation(client, mock_db):
     mock_cursor = MagicMock()
     mock_cursor.sort.return_value = mock_cursor
