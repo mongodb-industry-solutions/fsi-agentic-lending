@@ -6,7 +6,8 @@ supplies a US business location (address and/or coordinates) plus a loan
 purpose / business plan description; the assessor returns a structured
 risk-assessment report. Nothing is persisted.
 
-Three endpoints:
+Four endpoints:
+- GET  /risk-assessment/flood-context     — MongoDB $geoNear map/summary results
 - POST /risk-assessment/assess            — one-shot JSON report (fallback path)
 - GET  /risk-assessment/assess-stream     — SSE: step/token/section events,
                                             then a `done` event with the report
@@ -18,13 +19,14 @@ import json
 import logging
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from agents.llm import get_llm
+from services import flood_service
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["risk-assessment"])
@@ -43,12 +45,19 @@ DIMENSION_RATING_KEYS = (
 
 RISK_ASSESSOR_SYSTEM_PROMPT = """You are a senior commercial credit risk analyst at Leafy Bank, specializing in business loans to small businesses that require physical real estate (bakery shops, restaurants, cafes, retail stores, salons, etc.).
 
-You are given the business location in the USA (address and/or coordinates) and the applicant's loan purpose and business plan description. Using your knowledge of that locale and business category, produce a risk-assessment memo for the underwriting team.
+You are given the business location in the USA (address and/or coordinates), the applicant's loan purpose and business plan description, and—when coordinates are available—historical flood evidence queried from MongoDB with $geoNear. Using that evidence plus your knowledge of the locale and business category, produce a risk-assessment memo for the underwriting team.
 
-Consider, using your own knowledge (no tools, no external data sources):
+Consider:
 - The local market: area economics, foot traffic, demographics, competition saturation, commercial rents.
-- Environmental and natural-hazard exposure: FEMA flood zone likelihood (coastal, riverine, low-lying areas), hurricane/tornado/wildfire/seismic exposure, drainage, and any implications for property insurance cost and availability.
+- Environmental and natural-hazard exposure: the supplied historical flood reports, FEMA flood zone likelihood (coastal, riverine, low-lying areas), hurricane/tornado/wildfire/seismic exposure, drainage, and any implications for property insurance cost and availability.
 - The business plan: realism of financials, owner experience signals, loan purpose (start-up vs expansion), collateral value of the real estate.
+
+Historical flood evidence rules:
+- Use only the supplied counts, years, distances, and report fields when describing the MongoDB results. Distances are straight-line spherical distances, not driving distances or flood extents.
+- These are historical point reports, not flood-zone boundaries or a current FEMA determination. The source dataset ends in 2020 and must not be described as current beyond that year.
+- Zero matching reports means no matching records in this limited dataset, never that the site has no flood risk. An "unavailable" status means the query failed and is different from zero matches.
+- Do not sum damage across reports: reports can overlap and damage is sometimes missing. Do not invent damage figures or flood-zone designations.
+- Use the evidence as one input alongside all other risks, and recommend official flood-map, appraisal, and insurance verification where appropriate.
 
 Your report MUST consist of these six sections:
 1. Risk-Assessment Summary — a concise executive summary of the key risks.
@@ -77,7 +86,7 @@ Rate each dimension honestly — the composite need not equal any single dimensi
 
 FOLLOWUP_SYSTEM_PROMPT = """You are a senior commercial credit risk analyst at Leafy Bank. You have just produced the risk-assessment report shown below for a business loan application. The underwriting team (or the applicant) is now asking you follow-up questions about it.
 
-Answer concisely (3-6 sentences) and stay consistent with your report: you may expand on any section, quantify reasoning, or discuss how changes to the assumptions (loan size, down payment, location, lease terms) would shift the risk. If a question needs facts you cannot know, say what to verify rather than inventing specifics. Never contradict the report's rating unless the question changes a material assumption — if it does, explain how the rating would move."""
+Answer concisely (3-6 sentences) and stay consistent with your report: you may expand on any section, quantify reasoning, or discuss how changes to the assumptions (loan size, down payment, location, lease terms) would shift the risk. If a question needs facts you cannot know, say what to verify rather than inventing specifics. Treat any flood_evidence in the report as limited historical point reports through 2020, not a current FEMA determination; zero matches is not zero risk, and unavailable is not zero matches. Never contradict the report's rating unless the question changes a material assumption — if it does, explain how the rating would move."""
 
 # Matches a *complete* JSON string value for a key (closing quote must have
 # arrived), tolerating escaped quotes inside the value. Used to emit section
@@ -86,6 +95,50 @@ _KEY_STRING_RE = {
     key: re.compile(r'"' + key + r'"\s*:\s*"((?:[^"\\]|\\.)*)"')
     for key in SECTION_TEXT_KEYS + DIMENSION_RATING_KEYS + ("overall_rating",)
 }
+
+
+class FloodSummary(BaseModel):
+    count: int
+    within_5km: int
+    between_5_and_10km: int
+    nearest_distance_m: Optional[float] = None
+    earliest_year: Optional[int] = None
+    most_recent_year: Optional[int] = None
+
+
+class FloodEvent(BaseModel):
+    id: int
+    year: int
+    latitude: float
+    longitude: float
+    distance_m: float
+    state: Optional[str] = None
+    location: Optional[str] = None
+    damage: Optional[float] = None
+    cause: Optional[str] = None
+    source: Optional[str] = None
+    source_db: Optional[str] = None
+    source_id: Optional[str] = None
+
+
+class FloodContextResponse(BaseModel):
+    status: Literal["ok"]
+    center: Dict[str, float]
+    radius_km: int
+    since_year: int
+    data_through_year: int
+    summary: FloodSummary
+    events: List[FloodEvent]
+    truncated: bool
+
+
+class FloodEvidence(BaseModel):
+    status: Literal["ok", "unavailable"]
+    radius_km: int
+    since_year: int
+    data_through_year: int
+    summary: Optional[FloodSummary] = None
+    nearest_events: List[FloodEvent] = Field(default_factory=list)
 
 
 class RiskAssessmentRequest(BaseModel):
@@ -124,13 +177,23 @@ class RiskAssessmentResponse(BaseModel):
     # Fallback: raw model text when structured JSON could not be extracted
     markdown: Optional[str] = None
     generated_at: str
+    # Compact MongoDB evidence; full map markers stay out of follow-up prompts.
+    flood_evidence: Optional[FloodEvidence] = None
 
 
 class FollowupResponse(BaseModel):
     answer: str
 
 
-def _build_user_prompt(req: RiskAssessmentRequest) -> str:
+def _get_flood_evidence(req: RiskAssessmentRequest) -> Optional[dict]:
+    if req.latitude is None or req.longitude is None:
+        return None
+    return flood_service.get_assessment_evidence(req.latitude, req.longitude)
+
+
+def _build_user_prompt(
+    req: RiskAssessmentRequest, flood_evidence: Optional[dict]
+) -> str:
     parts = ["Please assess the following business loan application."]
     location_bits = []
     if req.address:
@@ -144,6 +207,12 @@ def _build_user_prompt(req: RiskAssessmentRequest) -> str:
         "Loan purpose and business plan described by the applicant:\n"
         f"{req.business_description}"
     )
+    if flood_evidence is not None:
+        parts.append(
+            "Historical flood evidence queried from MongoDB $geoNear. "
+            "Apply the evidence limitations from the system prompt:\n"
+            + json.dumps(flood_evidence, indent=2)
+        )
     parts.append(
         "Produce the risk-assessment report as the specified JSON object."
     )
@@ -174,7 +243,9 @@ def _normalize_rating(value: Any) -> Optional[str]:
     return rating if rating in VALID_RATINGS else None
 
 
-def _validate_report(data: dict) -> Optional[RiskAssessmentResponse]:
+def _validate_report(
+    data: dict, flood_evidence: Optional[dict]
+) -> Optional[RiskAssessmentResponse]:
     """Coerce the parsed JSON into the response model, or None if unusable."""
     rating = _normalize_rating(data.get("overall_rating"))
     if rating is None:
@@ -199,10 +270,13 @@ def _validate_report(data: dict) -> Optional[RiskAssessmentResponse]:
         environmental_risk=_normalize_rating(data.get("environmental_risk")),
         business_plan_risk=_normalize_rating(data.get("business_plan_risk")),
         generated_at=datetime.now(timezone.utc).isoformat(),
+        flood_evidence=flood_evidence,
     )
 
 
-def _json_fallback_report(raw: str) -> RiskAssessmentResponse:
+def _json_fallback_report(
+    raw: str, flood_evidence: Optional[dict]
+) -> RiskAssessmentResponse:
     """Hand raw model text to the frontend to render as-is."""
     return RiskAssessmentResponse(
         summary="",
@@ -215,17 +289,19 @@ def _json_fallback_report(raw: str) -> RiskAssessmentResponse:
         closing_note="",
         markdown=raw,
         generated_at=datetime.now(timezone.utc).isoformat(),
+        flood_evidence=flood_evidence,
     )
 
 
 def _run_assessment(req: RiskAssessmentRequest) -> RiskAssessmentResponse:
     """Synchronous LLM call (run in a worker thread from the route)."""
+    flood_evidence = _get_flood_evidence(req)
     llm = get_llm()
-    user_prompt = _build_user_prompt(req)
+    user_prompt = _build_user_prompt(req, flood_evidence)
     raw = llm.predict_with_system(user_prompt, RISK_ASSESSOR_SYSTEM_PROMPT)
 
     data = _extract_json(raw)
-    report = _validate_report(data) if data else None
+    report = _validate_report(data, flood_evidence) if data else None
     if report is None:
         # One retry — ask the model to fix its formatting
         retry_prompt = (
@@ -235,11 +311,11 @@ def _run_assessment(req: RiskAssessmentRequest) -> RiskAssessmentResponse:
         )
         raw = llm.predict_with_system(retry_prompt, RISK_ASSESSOR_SYSTEM_PROMPT)
         data = _extract_json(raw)
-        report = _validate_report(data) if data else None
+        report = _validate_report(data, flood_evidence) if data else None
     if report is None:
         # Last resort: hand the raw text to the frontend to render as-is
         logger.warning("Risk assessment JSON extraction failed; returning raw text")
-        return _json_fallback_report(raw)
+        return _json_fallback_report(raw, flood_evidence)
     return report
 
 
@@ -254,16 +330,19 @@ def _stream_assessment_events(req: RiskAssessmentRequest):
       {"type":"done","report"}— the validated full report
       {"type":"error",...}    — failure (the client falls back to POST)
     """
-    llm = get_llm()
-    user_prompt = _build_user_prompt(req)
     steps = [
-        {"key": "plan", "n": 1, "title": "Analyzing business plan & financial signals"},
-        {"key": "llm", "n": 2, "title": "Drafting assessment memo"},
-        {"key": "validate", "n": 3, "title": "Validating report structure"},
+        {"key": "flood", "n": 1, "title": "Querying historical flood records with MongoDB"},
+        {"key": "plan", "n": 2, "title": "Analyzing business plan & financial signals"},
+        {"key": "llm", "n": 3, "title": "Drafting assessment memo"},
+        {"key": "validate", "n": 4, "title": "Validating report structure"},
     ]
     try:
-        yield f'data: {json.dumps({"type": "step", **steps[0]})}\n\n'
-        yield f'data: {json.dumps({"type": "step", **steps[1], "pending": True})}\n\n'
+        yield f'data: {json.dumps({"type": "step", **steps[0], "pending": True})}\n\n'
+        flood_evidence = _get_flood_evidence(req)
+        user_prompt = _build_user_prompt(req, flood_evidence)
+        llm = get_llm()
+        yield f'data: {json.dumps({"type": "step", **steps[1]})}\n\n'
+        yield f'data: {json.dumps({"type": "step", **steps[2], "pending": True})}\n\n'
 
         accumulated: list[str] = []
         emitted: set[str] = set()
@@ -288,9 +367,9 @@ def _stream_assessment_events(req: RiskAssessmentRequest):
                     yield f'data: {json.dumps({"type": "section", "key": key, "value": value})}\n\n'
 
         raw = "".join(accumulated)
-        yield f'data: {json.dumps({"type": "step", **steps[2], "pending": True})}\n\n'
+        yield f'data: {json.dumps({"type": "step", **steps[3], "pending": True})}\n\n'
         data = _extract_json(raw)
-        report = _validate_report(data) if data else None
+        report = _validate_report(data, flood_evidence) if data else None
         if report is None:
             # One retry, non-streamed, asking the model to fix its formatting
             retry_prompt = (
@@ -300,14 +379,31 @@ def _stream_assessment_events(req: RiskAssessmentRequest):
             )
             raw = llm.predict_with_system(retry_prompt, RISK_ASSESSOR_SYSTEM_PROMPT)
             data = _extract_json(raw)
-            report = _validate_report(data) if data else None
+            report = _validate_report(data, flood_evidence) if data else None
         if report is None:
             logger.warning("Risk assessment stream JSON extraction failed; returning raw text")
-            report = _json_fallback_report(raw)
+            report = _json_fallback_report(raw, flood_evidence)
         yield f'data: {json.dumps({"type": "done", "report": report.model_dump()})}\n\n'
     except Exception as e:  # noqa: BLE001 — one error event, then end the stream
         logger.error(f"Risk assessment stream failed: {e}")
         yield f'data: {json.dumps({"type": "error", "message": "The risk assessor is unavailable right now."})}\n\n'
+
+
+@router.get("/risk-assessment/flood-context", response_model=FloodContextResponse)
+async def get_historical_flood_context(
+    latitude: float = Query(..., ge=-90, le=90),
+    longitude: float = Query(..., ge=-180, le=180),
+):
+    """Find historical flood reports within 10 km using MongoDB $geoNear."""
+    try:
+        return await asyncio.to_thread(
+            flood_service.get_flood_context, latitude, longitude
+        )
+    except flood_service.FloodDataUnavailable as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Historical flood data is unavailable right now.",
+        ) from exc
 
 
 @router.post("/risk-assessment/assess", response_model=RiskAssessmentResponse)

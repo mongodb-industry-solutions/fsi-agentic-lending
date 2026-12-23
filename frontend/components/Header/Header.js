@@ -20,6 +20,7 @@ const SCREENS = [
 export default function Header({ activeScreen, onScreenChange, onInfoOpen }) {
   const [showResetModal, setShowResetModal] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [resetError, setResetError] = useState('');
   const [hasSession, setHasSession] = useState(false);
   const [compact, setCompact] = useState(false);
   const [narrow, setNarrow] = useState(false);
@@ -67,10 +68,23 @@ export default function Header({ activeScreen, onScreenChange, onInfoOpen }) {
 
   const handleReset = async () => {
     setResetting(true);
-    const result = await apiPost('/demo/reset', {}, { 'X-Demo-Reset': 'confirm' });
-    if (!result) {
-      console.warn('[LendFlow] Demo reset API call failed, proceeding with local cleanup');
+    setResetError('');
+    const demoSessionId = sessionStorage.getItem('lendflow_demo_session');
+
+    if (demoSessionId) {
+      const result = await apiPost(
+        '/demo/reset',
+        { demo_session_id: demoSessionId },
+        { 'X-Demo-Reset': 'confirm' },
+      );
+      if (!result) {
+        console.warn('[LendFlow] Demo reset API call failed; local session data retained');
+        setResetError('The demo session could not be reset. Your local data has been retained. Please try again.');
+        setResetting(false);
+        return;
+      }
     }
+
     sessionStorage.removeItem('lendflow_demo_session');
     sessionStorage.removeItem('lendflow_phase');
     sessionStorage.removeItem('lendflow_app_id');
@@ -229,7 +243,7 @@ export default function Header({ activeScreen, onScreenChange, onInfoOpen }) {
         {hasSession && (
           <button
             type="button"
-            onClick={() => setShowResetModal(true)}
+            onClick={() => { setResetError(''); setShowResetModal(true); }}
             style={{
               padding: `${spacing[1]}px ${spacing[3]}px`,
               minHeight: 28,
@@ -309,8 +323,17 @@ export default function Header({ activeScreen, onScreenChange, onInfoOpen }) {
             <div style={{
               fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.5, marginBottom: 20,
             }}>
-              This will clear all applications, documents, and conversation history created during this demo session. This action cannot be undone.
+              This will clear applications, documents, and conversation history created during the current browser session. Renewal data is unaffected. This action cannot be undone.
             </div>
+            {resetError && (
+              <div role="alert" style={{
+                padding: '8px 10px', marginBottom: 16, borderRadius: 'var(--radius-sm)',
+                background: 'var(--danger-dim)', color: 'var(--danger)',
+                fontSize: 11, lineHeight: 1.5,
+              }}>
+                {resetError}
+              </div>
+            )}
             <div style={{ display: 'flex', gap: 8 }}>
               <button
                 type="button"

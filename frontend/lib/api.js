@@ -32,6 +32,34 @@ export async function apiGet(path) {
   }
 }
 
+/** Error with the HTTP status preserved for callers that need recovery logic. */
+export class ApiError extends Error {
+  constructor(status, message, options) {
+    super(message, options);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+/**
+ * GET variant for flows that must distinguish a missing resource (404) from a
+ * transient network/server failure. Existing apiGet callers keep their
+ * null-on-error behavior; this variant throws ApiError instead.
+ */
+export async function apiGetOrThrow(path) {
+  let res;
+  try {
+    res = await fetch(`${API_BASE}${path}`);
+  } catch (err) {
+    throw new ApiError(0, `Network error during GET ${path}: ${err.message}`, { cause: err });
+  }
+
+  if (!res.ok) {
+    throw new ApiError(res.status, `API error: ${res.status}`);
+  }
+  return res.json();
+}
+
 export async function apiUpload(path, file, fields = {}) {
   try {
     const formData = new FormData();

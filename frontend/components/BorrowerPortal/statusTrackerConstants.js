@@ -94,6 +94,7 @@ export const STATUS_TO_STAGE = {
   funded: 4,
   active: 4,
   error: -1,
+  hitl_error: -1,
 };
 
 export function formatTime(date) {
